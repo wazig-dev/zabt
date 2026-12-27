@@ -183,24 +183,18 @@ jobs:
         with:
           name: zabt ${{ steps.version.outputs.version }}
           body: |
-            This is the first release of Zabt under its own name and version. Zabt is a set of WebAssembly tools packaged in a single binary. It is a fork of WABT, and was published as `wabt` until 3.0.0-dev.21. It is a beta: please [report problems](https://github.com/wazig-dev/zabt/issues).
+            Zabt is a set of WebAssembly tools packaged in a single binary. It is a beta: please [report problems](https://github.com/wazig-dev/zabt/issues).
 
             ## Highlights
 
-            These are the main changes since `wabt` 3.0.0-dev.21.
+            - **Async exports.** `zabt component new` accepts the names that wit-component uses for async exports, so modules built with wit-bindgen work. The name of the core export decides how the function is lifted: a plain name is synchronous, `[async-lift-stackful]` is `async`, and `[async-lift]` is `async` with a callback. Only `[async-lift-stackful]` needs Wasmtime's `component-model-async-stackful` option.
+            - **Async imports.** `[task-return]` and `[task-cancel]` are accepted from `[export]<interface>` and `[export]$root`, and `[waitable-set-wait]` and `[waitable-set-poll]` from `$root`.
+            - **Many parameters.** Exported functions whose parameters don't fit in 16 core values are lifted with `realloc`. Before, the component was invalid.
 
-            - **OCI artifacts.** `zabt oci` can push, resolve, inspect, pull, copy, and list tags for validated WebAssembly artifacts in registries and image layouts. It does not execute code or verify signatures.
-            - **Module optimizer.** `zabt module optimize` runs behavior-preserving passes on core modules and validates the result.
-            - **WASI 0.3.3.** Components can use cooperative threading, `wasi:http/filter`, `map<K, V>`, `implements`, and `@external-id`.
-            - **Safer Preview 1 adapter.** File calls no longer corrupt other open files, large directories are read completely, and the reactor adapter has an allocator.
-            - **Stricter validation.** Instructions, declarations, and constants are checked against the enabled features.
+            ## Changed
 
-            ## Breaking changes
-
-            - The binary is `zabt` instead of `wabt`. There is no alias. Subjects, verbs and options are the same.
-            - The Zig package and its artifacts are `zabt` instead of `wabt`.
-            - The `schema` field in OCI JSON output is `zabt.oci.*` instead of `wabt.oci.*`.
-            - The version starts again at 1.0.0-beta.1, which is newer than every `wabt` release. See [upgrading from wabt](https://github.com/wazig-dev/zabt/blob/main/INSTALL.md#upgrading-from-wabt).
+            - `zabt component new` reports an error if the core module doesn't export a function that the world exports, or if the signature of an export or of a `task.return` import is wrong. Before, it wrote an invalid component.
+            - A plain export of an async function can still return through `task.return`, as in beta.1. If the function has no result, this now needs the `[task-return]<export>` import. Without it, the function is lifted synchronously.
 
             ## Install
 
@@ -210,7 +204,7 @@ jobs:
             ghr install wazig-dev/zabt@v${{ steps.version.outputs.version }}
             ```
 
-            **Full Changelog**: https://github.com/wazig-dev/zabt/compare/v3.0.0-dev.21...v${{ steps.version.outputs.version }}
+            **Full Changelog**: https://github.com/wazig-dev/zabt/compare/v1.0.0-beta.1...v${{ steps.version.outputs.version }}
           files: |
             zabt-*.tar.gz
             zabt-*.tar.xz
