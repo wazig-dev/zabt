@@ -31,7 +31,7 @@ pub const ValidateError = error{ UnexpectedEof, InvalidMagic };
 /// For components, "loaded successfully" is the validation criterion
 /// — the loader does structural parsing of every section and rejects
 /// malformed binaries.  This matches the `wasm-tools validate`
-/// behaviour exercised by `wamr/build.zig`'s `installAndValidate`.
+/// behaviour exercised by `zamr/build.zig`'s `installAndValidate`.
 pub fn validateBytes(allocator: std.mem.Allocator, wasm_bytes: []const u8) !void {
     return validateBytesWithOptions(allocator, wasm_bytes, .{});
 }

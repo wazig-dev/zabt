@@ -6,7 +6,7 @@
 //! component binary.
 //!
 //! Structure (matches wasm-tools `wit-component` 0.220.0 output for
-//! the wamr fixtures):
+//! the zamr fixtures):
 //!
 //! ```text
 //! preamble (magic + component version)
@@ -26,9 +26,9 @@
 //! export "<world>" sort=type idx=0
 //! ```
 //!
-//! MVP scope — sufficient for all three wamr fixtures (`zig-adder`,
+//! MVP scope — sufficient for all three zamr fixtures (`zig-adder`,
 //! `zig-calculator-cmd`, `mixed-zig-rust-calc`) plus the zabt-built
-//! `wasi-preview1` adapter world (`cataggar/wamr#453`):
+//! `wasi-preview1` adapter world (`wazig-dev/zamr#453`):
 //!
 //!   * Worlds with `export <iface>;` (in-package) and
 //!     `import <ns>:<pkg>/<iface>[@<ver>];` (qualified) extern refs.
@@ -1889,7 +1889,7 @@ test "metadata_encode: zig-adder world round-trips through loader" {
 
 test "metadata_encode: zig-calculator-cmd app world (import only)" {
     // Combined source: package + adder interface + app world that
-    // imports it qualified. (The real wamr layout splits the dep
+    // imports it qualified. (The real zamr layout splits the dep
     // package into wit/deps/adder/world.wit; for a single-source
     // test we fold them.)
     const source =
@@ -1961,7 +1961,7 @@ test "metadata_encode #258: unresolvable interface names itself in EncodeDiagnos
 }
 
 test "metadata_encode: multi-package resolver — cross-package import" {
-    // Mirrors the wamr `zig-calculator-cmd` layout: the main package
+    // Mirrors the zamr `zig-calculator-cmd` layout: the main package
     // defines a world that imports from a sibling package found under
     // `<root>/deps/adder/`. This test exercises the resolver path
     // end-to-end (resolver → metadata_encode → loader) without

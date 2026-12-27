@@ -2,7 +2,7 @@
 //! into a core wasm so it can be wrapped into a component.
 //!
 //! Drop-in replacement for the subset of `wasm-tools component embed`
-//! exercised by `cataggar/wamr/build.zig`:
+//! exercised by `wazig-dev/zamr/build.zig`:
 //!
 //!   zabt component embed [-w <world>] [-o <out>] <wit-path> <core.wasm>
 //!

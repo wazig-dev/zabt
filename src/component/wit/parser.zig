@@ -1217,7 +1217,7 @@ test "parse: package decl only" {
     try testing.expectEqualStrings("0.1.0", doc.package.?.version.?);
 }
 
-test "parse: wamr adder example" {
+test "parse: zamr adder example" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source =
@@ -1253,7 +1253,7 @@ test "parse: wamr adder example" {
     try testing.expect(world.items[0] == .@"export");
 }
 
-test "parse: wamr calculator-cmd example" {
+test "parse: zamr calculator-cmd example" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const source =

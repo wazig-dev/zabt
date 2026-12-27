@@ -16,7 +16,7 @@
 //! `metadata_encode.encodeWorldFromResolver` look up qualified
 //! interface references across the package set.
 //!
-//! The wamr fixtures (`zig-calculator-cmd`, `mixed-zig-rust-calc`)
+//! The zamr fixtures (`zig-calculator-cmd`, `mixed-zig-rust-calc`)
 //! use this exact layout: `wit/world.wit` + `wit/deps/adder/world.wit`.
 //! Before this resolver, `encodeWorld` only saw the main doc and
 //! would fail with `error.UnknownInterface` whenever the world
@@ -271,7 +271,7 @@ fn findInterfaceInDoc(doc: ast.Document, name: []const u8) ?ast.Interface {
 /// either both versions match exactly or one of them is unspecified.
 /// This is the relaxed comparison `wasm-tools` performs when resolving
 /// a `<ns>:<pkg>/<iface>[@<ver>]` ref against the packages it knows
-/// about — wamr's fixtures pin the version on the ref but a number
+/// about — zamr's fixtures pin the version on the ref but a number
 /// of upstream patterns leave it off in the dep package's own
 /// `package <id>;` line.
 fn packageMatches(have: ast.PackageId, want: ast.PackageId) bool {

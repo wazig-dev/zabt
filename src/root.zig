@@ -5,7 +5,7 @@
 //! modules in both binary (.wasm) and text (.wat) formats.
 //!
 //! zabt does not execute WebAssembly. Conformance testing against the
-//! WebAssembly spec suite lives in cataggar/wamr, which consumes the
+//! WebAssembly spec suite lives in wazig-dev/zamr, which consumes the
 //! `wast_runner` helpers here to convert `.wast` files into commands.
 
 pub const types = @import("types.zig");

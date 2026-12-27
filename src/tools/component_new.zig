@@ -1,7 +1,7 @@
 //! `zabt component new` — wrap a core wasm module (with embedded
 //! component-type metadata) into a top-level WebAssembly component.
 //!
-//! Drop-in subset of `wasm-tools component new` for the wamr build
+//! Drop-in subset of `wasm-tools component new` for the zamr build
 //! pipeline:
 //!
 //!   zabt component new [-o <out>] [--skip-validation]
@@ -19,7 +19,7 @@
 //!    type matching the interface's signature, a `(canon lift)`, an
 //!    instance bundling the lifted funcs, and a top-level export
 //!    under the qualified interface name. Suitable for plain
-//!    reactor-style cores like the wamr `zig-adder` fixture.
+//!    reactor-style cores like the zamr `zig-adder` fixture.
 //!
 //! 2. **Adapter splice** (`--adapt wasi_snapshot_preview1=<a.wasm>`):
 //!    delegate to `zabt.component.adapter.adapter.splice`, which
@@ -36,7 +36,7 @@
 //!
 //!    Two adapter shapes are supported transparently — `splice`
 //!    classifies via `detectShape`:
-//!      * **command** (the wamr `zig-hello` / `zig-calculator-cmd`
+//!      * **command** (the zamr `zig-hello` / `zig-calculator-cmd`
 //!        / `mixed-zig-rust-calc` fixtures): the adapter declares
 //!        `wasi:cli/run@…` and the wrapping component lifts a
 //!        single `wasi:cli/run` top-level export.
@@ -580,7 +580,7 @@ fn pickBuiltinAdapter(alloc: std.mem.Allocator, core_bytes: []const u8) []const 
 /// Funcs that don't pass this check are silently skipped from the
 /// import-wiring pass — the wrapping component is still valid (the
 /// core wasm's matching import is left dangling, same as before #202),
-/// but those calls will fall through to wamr's no-op stub. Lifting
+/// but those calls will fall through to zamr's no-op stub. Lifting
 /// the restriction is tracked under #203 along with the memory +
 /// cabi_realloc opts that string/list lowering needs anyway.
 fn sigFitsImportBody(
@@ -5740,7 +5740,7 @@ test "buildComponent #202: emits canon.lower + with-args for imported interface 
     // wired through the wrapping component into the core wasm's
     // matching import. Before #202, `core_instances[0].instantiate.args`
     // was empty and no `canon.lower` was emitted, so the core import
-    // dangled and wamr's interpreter quietly returned 0.
+    // dangled and zamr's interpreter quietly returned 0.
     //
     // Synth core module: 1 type `(func -> i32)`, 1 type
     // `(func i32 i32 -> )`, 1 import

@@ -1,7 +1,7 @@
 //! `zabt component compose` — link a consumer component's imports to
 //! one or more provider components' exports.
 //!
-//! Drop-in subset of `wasm-tools compose` for the wamr build pipeline:
+//! Drop-in subset of `wasm-tools compose` for the zamr build pipeline:
 //!
 //!   zabt component compose [-d <provider.wasm>]... [-o <out>] [--skip-validation] <consumer.wasm>
 //!
@@ -14,7 +14,7 @@
 //!       - nests the consumer + each provider as `components[]`,
 //!       - instantiates each provider once with no args (assumes
 //!         providers themselves are self-contained — typical for the
-//!         wamr `zig-adder` use case),
+//!         zamr `zig-adder` use case),
 //!       - aliases the matched export of each provider instance,
 //!       - instantiates the consumer, passing the matched aliases as
 //!         instantiation args under the import names,
@@ -1701,7 +1701,7 @@ test "composeBinaries: bubbled import passes through to consumer instantiation" 
 }
 
 test "composeBinaries: multi-package consumer + provider end-to-end" {
-    // Mirrors the wamr `zig-calculator-cmd` topology: a consumer
+    // Mirrors the zamr `zig-calculator-cmd` topology: a consumer
     // component imports `docs:adder/add@0.1.0` from a sibling
     // package, and a provider component exports the same qualified
     // interface. Composing the two should fully bind the import

@@ -289,7 +289,7 @@ test "OCI qualification workflow, manifest, documentation, and package contracts
         "does not execute",
         "signing or signature verification",
         "production-readiness",
-        "wamr and wasmtime execution is outside transport qualification",
+        "zamr and wasmtime execution is outside transport qualification",
     });
 
     try requireNormalizedText(allocator, "README.md", &.{

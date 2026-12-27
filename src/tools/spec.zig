@@ -15,7 +15,7 @@ pub const usage =
     \\  to-json  Convert a .wast spec test to JSON + .wasm files (was wast2json / json-from-wast)
     \\
     \\zabt does not execute WebAssembly. To run a .wast against an engine,
-    \\convert it with `to-json` and use a runtime such as cataggar/wamr.
+    \\convert it with `to-json` and use a runtime such as wazig-dev/zamr.
     \\
     \\Planned (not yet implemented — see #137):
     \\  validate  Structurally validate a .wast file

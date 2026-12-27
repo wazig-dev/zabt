@@ -8,7 +8,7 @@
 //! have a strict ordering). Each section's definitions are appended to the
 //! appropriate index space.
 //!
-//! Originally developed in `cataggar/wamr` (`src/component/loader.zig`,
+//! Originally developed in `wazig-dev/zamr` (`src/component/loader.zig`,
 //! Apache-2.0). Adapted for zabt.
 
 const std = @import("std");

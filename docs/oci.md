@@ -456,7 +456,7 @@ Azure CLI session as required by local policy.
 
 ### Runtime execution is outside transport qualification
 
-WAMR and Wasmtime execution is outside transport qualification. A downloaded
+Zamr and Wasmtime execution is outside transport qualification. A downloaded
 component may be run later, as a separate operator process, when its world is
 supported by the selected host:
 
@@ -465,10 +465,10 @@ $ wasmtime --version
 $ wasmtime run ./pulled-component.wasm
 ```
 
-Use a WAMR command only when that particular WAMR build advertises the required
+Use a Zamr command only when that particular Zamr build advertises the required
 component-model and WASI support. Record the runtime version and downloaded
 SHA-256. Pull never executes code, and transport evidence is not runtime
-qualification, general Wasmtime/WAMR compatibility, Kusto WASI POST-body
+qualification, general Wasmtime/Zamr compatibility, Kusto WASI POST-body
 support, signature verification, or production readiness.
 
 ## Releases, notices, and attestations
