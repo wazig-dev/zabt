@@ -1,0 +1,19 @@
+package local:p@0.1.0;
+
+interface api {
+    resource counter {
+        constructor(start: u32);
+        get: async func() -> u32;
+    }
+    sync: async func(s: string) -> string;
+    stackful: async func(s: string) -> string;
+    callback: async func(s: string) -> string;
+    many: async func(
+        a: tuple<u32, u32, u32, u32, u32, u32, u32, u32, u32>,
+        b: tuple<u32, u32, u32, u32, u32, u32, u32, u32, u32>,
+    ) -> u32;
+}
+
+world hello {
+    export api;
+}

@@ -388,7 +388,7 @@ pub fn flatten(vt: ctypes.ValType, resolver: TypeResolver) FlatInfo {
 }
 
 fn flattenInner(vt: ctypes.ValType, resolver: TypeResolver, depth: u32) FlatInfo {
-    if (depth > 32) return .{ .flat = 1 }; // recursion guard
+    if (depth > max_type_depth) return .{ .flat = 1 }; // recursion guard
     return switch (vt) {
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .char => .{ .flat = 1 },
         .s64, .u64 => .{ .flat = 1 },
@@ -542,6 +542,9 @@ fn saturatingAdd(a: u32, b: u32) u32 {
     return if (sum > 32) 32 else @intCast(sum);
 }
 
+/// Recursion guard for flattening, far beyond the nesting of real interfaces.
+const max_type_depth: u32 = 1000;
+
 /// Maximum number of flat values that fit in registers — beyond
 /// these, the canon ABI passes through memory pointers.
 pub const MAX_FLAT_PARAMS: u32 = 16;
@@ -638,7 +641,8 @@ pub fn classifyFunc(ftr: FuncTypeRef) Classification {
 pub const LiftOpts = struct {
     /// `(memory <main_memory>)` — params or results reach memory.
     memory: bool,
-    /// `(realloc <cabi_realloc>)` — a param contains string/list.
+    /// `(realloc <cabi_realloc>)` — a param contains string/list, or the
+    /// params exceed the flat limit.
     realloc: bool,
     /// `string-encoding=utf8` — any param or result contains string.
     string_encoding: bool,
@@ -692,7 +696,8 @@ pub fn classifyFuncLift(ftr: FuncTypeRef) LiftOpts {
 
     return .{
         .memory = need_memory,
-        .realloc = params_need_realloc,
+        // Params past the flat limit are passed in memory the caller allocates.
+        .realloc = params_need_realloc or params_flat > MAX_FLAT_PARAMS,
         .string_encoding = any_string,
         // Async exports return via `task.return` and forbid `post-return` on `canon lift`.
         .needs_post_return = !ft.is_async and results_need_cleanup,
@@ -794,10 +799,7 @@ fn flattenSlots(
     depth: u32,
     out: *std.ArrayListUnmanaged(wtypes.ValType),
 ) Error!void {
-    if (depth > 32) {
-        try out.append(arena, .i32);
-        return;
-    }
+    if (depth > max_type_depth) return error.UnsupportedShape;
     switch (vt) {
         .bool, .s8, .u8, .s16, .u16, .s32, .u32, .char => try out.append(arena, .i32),
         .s64, .u64 => try out.append(arena, .i64),
@@ -1369,6 +1371,18 @@ test "classifyFuncLift: async func with map<string, u32> result never requests p
     try std.testing.expect(lo.memory);
     try std.testing.expect(lo.string_encoding);
     try std.testing.expect(!lo.needs_post_return);
+}
+
+test "classifyFuncLift: params past the flat limit need realloc" {
+    const params: [MAX_FLAT_PARAMS + 1]ctypes.NamedValType = @splat(.{ .name = "p", .type = .u32 });
+    const resolver = TypeResolver{ .inst_decls = &.{}, .world_decls = &.{} };
+    const at_limit = classifyFuncLift(.{
+        .func = .{ .params = params[0..MAX_FLAT_PARAMS], .results = .none },
+        .resolver = resolver,
+    });
+    try testing.expect(!at_limit.memory and !at_limit.realloc);
+    const past_limit = classifyFuncLift(.{ .func = .{ .params = &params, .results = .none }, .resolver = resolver });
+    try testing.expect(past_limit.memory and past_limit.realloc);
 }
 
 test "lowerCoreSig: sync func with >16 flat params (9 map<string, u32>) spills params to i32 before retptr" {
