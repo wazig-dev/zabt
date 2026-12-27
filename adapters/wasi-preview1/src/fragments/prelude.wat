@@ -1,13 +1,13 @@
 ;; ── wasi:cli@0.2.x preview1 → preview2 adapter ──────────────────────────
 ;;
 ;; Hand-authored WAT for the zabt-native preview1 adapter (tracks
-;; cataggar/wamr#453). Shape mirrors the wasmtime
+;; wazig-dev/zamr#453). Shape mirrors the wasmtime
 ;; `wasi_snapshot_preview1.command.wasm` adapter (see
 ;; ../README.md for the side-by-side dissection) with one
 ;; deliberate divergence: `proc_exit` lowers through
 ;; `wasi:cli/exit.exit-with-code(u8)` rather than the lossy
 ;; `wasi:cli/exit.exit(result)`. That preserves the numeric exit
-;; code end-to-end and lets wamr drop the `exit_code_sink`
+;; code end-to-end and lets zamr drop the `exit_code_sink`
 ;; workaround added in #447/#448.
 ;;
 ;; Status: full preview1 surface wired through the v3 scope

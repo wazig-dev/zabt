@@ -9,9 +9,9 @@ $ zig build test
 Wasm 3.0 spec tests — `zabt` does not execute WebAssembly, so the
 [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite)
 conformance run lives in
-[cataggar/wamr](https://github.com/cataggar/wamr), which uses the
+[wazig-dev/zamr](https://github.com/wazig-dev/zamr), which uses the
 `.wast` helpers from this repository to convert the suite into commands
-and then runs them on the WAMR engine. See `zig build spec-testsuite`
+and then runs them on the Zamr engine. See `zig build spec-testsuite`
 there.
 
 To convert a single `.wast` file to JSON + `.wasm` modules:

@@ -8,12 +8,12 @@ the `zabt` CLI, and used as the default `--adapt` source for
 
 [wm-adapter]: https://github.com/bytecodealliance/wasmtime/blob/main/crates/wasi-preview1-component-adapter/README.md
 
-Tracks [cataggar/wamr#453][issue]. The motivation (drop the lossy
+Tracks [wazig-dev/zamr#453][issue]. The motivation (drop the lossy
 `wasi:cli/exit.exit(result)` round-trip, drop the
 `exit_code_sink` workaround, ship a reviewable in-tree adapter)
 is documented in that issue.
 
-[issue]: https://github.com/cataggar/wamr/issues/453
+[issue]: https://github.com/wazig-dev/zamr/issues/453
 
 ## Status: full v3 preview1 surface wired
 

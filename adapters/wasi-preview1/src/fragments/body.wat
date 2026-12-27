@@ -2,9 +2,9 @@
   ;;
   ;; `wasi:cli/exit@0.2.6.exit-with-code(u8)` is the lossless,
   ;; `@unstable(feature = cli-exit-with-code)` extension that
-  ;; preserves the numeric proc_exit code end-to-end. Wamr today
+  ;; preserves the numeric proc_exit code end-to-end. Zamr today
   ;; implements it on its host side (see
-  ;; `cataggar/wamr:src/component/wasi_cli_adapter.zig:cliExitWithCode`).
+  ;; `wazig-dev/zamr:src/component/wasi_cli_adapter.zig:cliExitWithCode`).
   ;; Wasmtime v44 also implements it but gates the linker binding
   ;; behind `-S cli-exit-with-code` (off by default).
   ;;
@@ -534,7 +534,7 @@
   ;;
   ;;   1. Call `wasi:cli/exit.exit-with-code(u8)`. On runtimes that
   ;;      have bound the `@unstable(cli-exit-with-code)` extension
-  ;;      (wamr today) this traps with the original numeric code
+  ;;      (zamr today) this traps with the original numeric code
   ;;      stashed on the host — the rest of this body never runs.
   ;;
   ;;   2. If `exit-with-code` returned (i.e. the runtime stubs it

@@ -5,7 +5,7 @@
 //! higher-level container that can embed core modules, other components, and
 //! defines interface types, canonical functions, and resource lifecycles.
 //!
-//! Originally developed in `cataggar/wamr` (`src/component/types.zig`,
+//! Originally developed in `wazig-dev/zamr` (`src/component/types.zig`,
 //! Apache-2.0). Adapted for zabt as the shared component AST used by
 //! `zabt component embed`, `zabt component new`, and
 //! `zabt component compose`.

@@ -10,14 +10,14 @@
 //!   2. Standalone helper tests in `adapter.zig`
 //!      (`stripComponentTypeSections`, `buildMainModuleFallback`,
 //!      `coreToCompValType`).
-//!   3. End-to-end via the wamr fixtures (`zig-hello`,
+//!   3. End-to-end via the zamr fixtures (`zig-hello`,
 //!      `zig-calculator-cmd`, `mixed-zig-rust-calc`) — out-of-tree.
 //!
 //! What's missing — and what this module enables — is an in-tree
 //! end-to-end assertion that `splice()` produces a structurally
 //! correct component on a hermetic synthesised input pair. A
 //! regression in the splicer's choreography that today only fails
-//! the wamr CI lane will then also fail `zig build test`.
+//! the zamr CI lane will then also fail `zig build test`.
 //!
 //! The synthesised pair is the smallest shape that exercises every
 //! phase of `splice()`:

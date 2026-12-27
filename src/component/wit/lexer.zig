@@ -549,7 +549,7 @@ test "lex: import with interface ref" {
     );
 }
 
-test "lex: full wamr adder example" {
+test "lex: full zamr adder example" {
     const source =
         \\package docs:adder@0.1.0;
         \\

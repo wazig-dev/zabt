@@ -62,7 +62,7 @@ than make the tool exit with an error.
 `zabt` does not execute WebAssembly. It parses, validates, transforms and
 prints modules; it has no interpreter, JIT, or AOT compiler, and it never
 runs guest code. Conformance testing against the WebAssembly spec suite
-lives in [cataggar/wamr](https://github.com/cataggar/wamr), which is where
+lives in [wazig-dev/zamr](https://github.com/wazig-dev/zamr), which is where
 execution-related reports belong. The following are in scope:
 
 - Crashes, panics, assertion failures, or unbounded memory growth

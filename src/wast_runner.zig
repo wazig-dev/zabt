@@ -6,7 +6,7 @@
 //! not parse, validate, instantiate, or execute WebAssembly.
 //!
 //! Consumers are `zabt spec to-json` and the conformance runner in
-//! cataggar/wamr, which executes the resulting commands on the WAMR engine.
+//! wazig-dev/zamr, which executes the resulting commands on the Zamr engine.
 
 const std = @import("std");
 const types = @import("types.zig");

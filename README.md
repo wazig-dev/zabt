@@ -2,7 +2,7 @@
 
 Zabt is a set of WebAssembly tools packaged in a single binary. It is a fork of [WABT](https://github.com/WebAssembly/wabt), rewritten in Zig and maintained with AI assistance.
 
-It supports the Wasm 3.0 proposals. Zabt does not execute WebAssembly. Its parser, validator and binary writer are exercised against the full [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite) (257 `.wast` files, 65k+ assertions) by [cataggar/wamr](https://github.com/cataggar/wamr), which runs the resulting modules on the WAMR engine.
+It supports the Wasm 3.0 proposals. Zabt does not execute WebAssembly. Its parser, validator and binary writer are exercised against the full [WebAssembly/testsuite](https://github.com/WebAssembly/testsuite) (257 `.wast` files, 65k+ assertions) by [wazig-dev/zamr](https://github.com/wazig-dev/zamr), which runs the resulting modules on the Zamr engine.
 
 This is an independent project. It is not affiliated with, sponsored by, or endorsed by the upstream WABT project or the W3C. Please report problems in [this repository's issues](https://github.com/wazig-dev/zabt/issues), not upstream.
 

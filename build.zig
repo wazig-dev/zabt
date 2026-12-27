@@ -107,7 +107,7 @@ pub fn build(b: *std.Build) void {
     // `adapters/wasi-preview1/src/adapter.wat` using the zabt library. See
     // `adapters/wasi-preview1/README.md` for the surface coverage, the
     // current scaffold status, and the roadmap up to the embedded-default
-    // adapter for `zabt component new` (tracked under cataggar/wamr#453).
+    // adapter for `zabt component new` (tracked under wazig-dev/zamr#453).
     // Build the tool for the actual host machine (NOT the user's
     // `-Dtarget`): the tool runs at build time on the build platform
     // to produce the adapter wasm. `b.graph.host` in Zig 0.16 returns
@@ -934,7 +934,7 @@ pub fn build(b: *std.Build) void {
     // WASI testsuite (vendored at `tests/wasi-testsuite`) and requires zabt's
     // component loader to decode every one (`zabt component objdump`). zabt is
     // a toolkit, not a runtime, so this is the loader-parity analog of the
-    // wamr project's wasip3 runtime gate. Not in the default `test` aggregate
+    // zamr project's wasip3 runtime gate. Not in the default `test` aggregate
     // (needs the testsuite submodule); skips cleanly when the suite isn't
     // checked out. Run locally with `zig build wasi-p3-testsuite`.
     const wasip3_runner_exe = b.addExecutable(.{
