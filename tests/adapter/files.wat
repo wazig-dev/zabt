@@ -37,6 +37,7 @@
   (memory (export "memory") 3)
   ;; 0: iovecs, 32: result, 40: new fd, 64: fdstat, 128 and 192: filestats
   (data (i32.const 1024) "a.txtb.txt")
+  (data (i32.const 1034) "caf\e9")
   (data (i32.const 1040) "12345xxyzw!")
 
   (global $failed (mut i32) (i32.const 0))
@@ -171,11 +172,18 @@
       (br_if $next (i32.lt_u (local.get $i) (i32.const 80000))))
     (call $check (i32.const 64) (i32.eqz (call $fd_close (local.get $fd)))))
 
+  ;; The host traps for a string that is not valid UTF-8.
+  (func $test_path
+    (call $check (i32.const 70)
+      (i32.eq (call $path_open (i32.const 3) (i32.const 0) (i32.const 1034) (i32.const 4)
+        (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 40)) (i32.const 25))))
+
   (func $test (export "zabt:adapter-test/files#test") (result i32)
     (call $test_append)
     (call $test_renumber)
     (call $test_inode_numbers)
     (call $test_large_writes)
+    (call $test_path)
     (global.get $failed))
 
   ;; `build.zig` passes 150 arguments with 1000 bytes each. The adapter's

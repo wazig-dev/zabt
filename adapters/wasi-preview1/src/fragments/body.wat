@@ -1290,6 +1290,111 @@
     i32.store
     i32.const 0)
 
+  ;; Helper: return 0 if the path `ptr[0..len]` is valid UTF-8, or else
+  ;; EILSEQ. Preview1 paths are bytes, but preview2 paths are strings,
+  ;; and the host traps if one is not valid.
+  (func $check_path (param $ptr i32) (param $len i32) (result i32)
+    (local $end i32) (local $byte i32) (local $rest i32)
+    (local $char i32) (local $min i32)
+    local.get $ptr
+    local.get $len
+    i32.add
+    local.set $end
+    block $invalid
+      block $done
+        loop $next
+          local.get $ptr
+          local.get $end
+          i32.ge_u
+          br_if $done
+          local.get $ptr
+          i32.load8_u
+          local.set $byte
+          local.get $ptr
+          i32.const 1
+          i32.add
+          local.set $ptr
+          local.get $byte
+          i32.const 0x80
+          i32.lt_u
+          br_if $next
+          ;; rest = how many bytes follow; char = the bits so far;
+          ;; min = the first character that needs so many bytes
+          local.get $byte  i32.const 0xe0  i32.and  i32.const 0xc0  i32.eq
+          if
+            i32.const 1  local.set $rest
+            local.get $byte  i32.const 0x1f  i32.and  local.set $char
+            i32.const 0x80  local.set $min
+          else
+            local.get $byte  i32.const 0xf0  i32.and  i32.const 0xe0  i32.eq
+            if
+              i32.const 2  local.set $rest
+              local.get $byte  i32.const 0x0f  i32.and  local.set $char
+              i32.const 0x800  local.set $min
+            else
+              local.get $byte  i32.const 0xf8  i32.and  i32.const 0xf0  i32.ne
+              br_if $invalid
+              i32.const 3  local.set $rest
+              local.get $byte  i32.const 0x07  i32.and  local.set $char
+              i32.const 0x10000  local.set $min
+            end
+          end
+          local.get $end
+          local.get $ptr
+          i32.sub
+          local.get $rest
+          i32.lt_u
+          br_if $invalid
+          loop $next_rest
+            local.get $ptr
+            i32.load8_u
+            local.tee $byte
+            i32.const 0xc0
+            i32.and
+            i32.const 0x80
+            i32.ne
+            br_if $invalid
+            local.get $char
+            i32.const 6
+            i32.shl
+            local.get $byte
+            i32.const 0x3f
+            i32.and
+            i32.or
+            local.set $char
+            local.get $ptr
+            i32.const 1
+            i32.add
+            local.set $ptr
+            local.get $rest
+            i32.const 1
+            i32.sub
+            local.tee $rest
+            br_if $next_rest
+          end
+          local.get $char
+          local.get $min
+          i32.lt_u
+          br_if $invalid
+          local.get $char
+          i32.const 0x10ffff
+          i32.gt_u
+          br_if $invalid
+          ;; surrogates: 0xd800..0xdfff
+          local.get $char
+          i32.const 0xfffff800
+          i32.and
+          i32.const 0xd800
+          i32.ne
+          br_if $next
+          br $invalid
+        end
+      end
+      i32.const 0
+      return
+    end
+    i32.const 25)                            ;; EILSEQ
+
   ;; Helper: decode the ret-area produced by a canon-lower'd
   ;; `result<_, error-code>` call into a preview1 errno. The
   ;; canonical layout is 8 bytes:
@@ -1963,6 +2068,8 @@
     (local $path_flags i32) (local $open_flags i32) (local $desc_flags i32)
     (local $rights_lo i32) (local $ra i32) (local $slot_addr i32)
     (local $tag i32) (local $payload i32) (local $slot i32)
+    local.get 2  local.get 3  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     ;; 1. Resolve dirfd. Use offsets in the short-lived ret-slot
     ;;    (0..32) for the three out-pointers (handle, n_preopens,
     ;;    slot_addr — we ignore slot_addr here but $resolve_fd
@@ -2694,6 +2801,8 @@
     (local $ra i32) (local $err i32) (local $handle i32)
     (local $tag i32) (local $src_ptr i32) (local $src_len i32)
     (local $copy_len i32)
+    local.get 1  local.get 2  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     call $ensure_ret_area
     local.set $ra
     local.get 0                             ;; fd
@@ -3094,6 +3203,8 @@
   ;; -> errno` → `descriptor.create-directory-at(handle, path)`.
   (func $path_create_directory (type $path_only_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
+    local.get 1  local.get 2  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0
     call $ensure_ret_area
     local.set $ra
@@ -3116,6 +3227,8 @@
   ;; -> errno` → `descriptor.remove-directory-at(handle, path)`.
   (func $path_remove_directory (type $path_only_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
+    local.get 1  local.get 2  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0
     call $ensure_ret_area
     local.set $ra
@@ -3138,6 +3251,8 @@
   ;; → `descriptor.unlink-file-at(handle, path)`.
   (func $path_unlink_file (type $path_only_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
+    local.get 1  local.get 2  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0
     call $ensure_ret_area
     local.set $ra
@@ -3163,6 +3278,10 @@
   ;; preview2 method has both paths after `self`.
   (func $path_symlink (type $path_symlink_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
+    local.get 0  local.get 1  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
+    local.get 3  local.get 4  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 2                            ;; dirfd
     call $ensure_ret_area
     local.set $ra
@@ -3193,6 +3312,10 @@
   (func $path_rename (type $path_rename_sig)
     (local $ra i32) (local $err i32)
     (local $old_handle i32) (local $new_handle i32)
+    local.get 1  local.get 2  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
+    local.get 4  local.get 5  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0                            ;; old_dirfd
     call $ensure_ret_area
     local.set $ra
@@ -3229,6 +3352,10 @@
   (func $path_link (type $path_link_sig)
     (local $ra i32) (local $err i32)
     (local $old_handle i32) (local $new_handle i32)
+    local.get 2  local.get 3  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
+    local.get 5  local.get 6  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0
     call $ensure_ret_area
     local.set $ra
@@ -3266,6 +3393,8 @@
   (func $path_filestat_set_times (type $path_filestat_set_times_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
     (local $atime_slot i32) (local $mtime_slot i32)
+    local.get 2  local.get 3  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0
     call $ensure_ret_area
     local.set $ra
@@ -3558,6 +3687,8 @@
   (func $path_filestat_get (type $path_filestat_get_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
     (local $stat_area i32)
+    local.get 2  local.get 3  call $check_path
+    if  i32.const 25  return  end      ;; EILSEQ
     local.get 0
     call $ensure_ret_area
     local.set $ra

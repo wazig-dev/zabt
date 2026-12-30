@@ -50,7 +50,9 @@ This directory ships:
     * `fd_prestat_get` / `fd_prestat_dir_name` →
       `wasi:filesystem/preopens.get-directories` (the first 31
       preopens);
-    * `path_open` → `descriptor.open-at`;
+    * `path_open` → `descriptor.open-at`. Like all functions with paths,
+      it returns `EILSEQ=25` for a path that is not valid UTF-8, because
+      preview2 hosts trap for it;
     * `path_create_directory`, `path_remove_directory`,
       `path_unlink_file`, `path_symlink`, `path_rename`,
       `path_link` → matching `descriptor.*-at` mutations;
