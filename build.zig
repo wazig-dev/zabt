@@ -1013,6 +1013,7 @@ pub fn build(b: *std.Build) void {
         _ = run.addOutputDirectoryArg("files");
         if (shape == .reactor) run.addArgs(&.{ "--invoke", "test()" });
         run.addFileArg(component);
+        if (shape == .command) for (0..150) |_| run.addArg(&@as([1000]u8, @splat('x')));
         run.expectStdOutEqual(if (shape == .reactor) "0\n" else "");
         adapter_regression_step.dependOn(&run.step);
     }

@@ -443,7 +443,8 @@
   ;;   2688..65536  Bump arena for `$arena_alloc` (used by mode 2 /
   ;;               mode 3 of `$cabi_import_realloc`). Cursor resets
   ;;               to 0 at the end of every preview1 body that
-  ;;               touches the import-alloc state machine.
+  ;;               touches the import-alloc state machine. If this is
+  ;;               not enough, the arena moves to a new allocation.
   ;;
   ;; The area is allocated lazily on first preview2 call via the
   ;; embed's `cabi_realloc`; we never free it (the embed instance
@@ -478,8 +479,8 @@
   ;;
   ;;   mode 2 — count. Used by `args_sizes_get` /
   ;;             `environ_sizes_get` / `fd_prestat_*`. Every
-  ;;             allocation is served from the bump arena starting
-  ;;             at `$ret_area + 2080` (`$arena_alloc`); `align == 1`
+  ;;             allocation is served from the bump arena
+  ;;             (`$arena_alloc`); `align == 1`
   ;;             allocs additionally accumulate their size into
   ;;             `$strings_sz` so the caller can compute
   ;;             `argv_buf_size` / `env_buf_size` without
@@ -487,7 +488,8 @@
   ;;             to 0 at the start of every preview1 body that
   ;;             enters mode 2 or 3, so the same physical bytes
   ;;             are reused across calls — no main-heap allocation
-  ;;             ever happens for args/environ/preopens.
+  ;;             happens for args/environ/preopens, unless they do
+  ;;             not fit.
   ;;
   ;;   mode 3 — separate. Used by `args_get` / `environ_get`.
   ;;             `align == 1` allocs go to `$strings_dst +
@@ -504,6 +506,8 @@
   ;; so leftover state can't bleed into the next call.
   (global $import_alloc_mode (mut i32) (i32.const 0))
   (global $oneshot_ptr       (mut i32) (i32.const 0))
+  (global $arena_base        (mut i32) (i32.const 0))
+  (global $arena_size        (mut i32) (i32.const 0))
   (global $arena_cur         (mut i32) (i32.const 0))
   (global $strings_dst       (mut i32) (i32.const 0))
   (global $strings_cur       (mut i32) (i32.const 0))
@@ -792,26 +796,36 @@
     end
     global.get $ret_area)
 
-  ;; Helper: bump-allocate `size` bytes from the arena at
-  ;; `$ret_area + 2688`, aligned up to `align` (which must be a power
-  ;; of two). Used by `$cabi_import_realloc` modes 2 / 3 to serve
+  ;; Helper: bump-allocate `size` bytes from the arena, aligned up to
+  ;; `align` (which must be a power of two, and at most 128). Used by
+  ;; `$cabi_import_realloc` modes 2 / 3 to serve
   ;; the list-backing allocation (and, in mode 2, the string
   ;; allocations too) without touching the embed's heap.
   ;;
+  ;; The arena starts at `$ret_area + 2688`.
   ;; Offset 2688 = 512 (short-lived ret-slots) + 2048
   ;; (`$descriptor_table`, 128 × 16-byte slots) + 128 (preopen
   ;; handle cache). See the `$ret_area` doc for the full page layout.
   ;;
-  ;; The arena is not bounds-checked: a host that returns
-  ;; pathologically many or pathologically long strings could
-  ;; overrun the 62848-byte capacity. For realistic preview1 use
-  ;; (n_args + n_envvars ≪ 4096, total bytes ≪ 64 KiB), this is
-  ;; comfortably safe; the failure mode if violated is corruption
-  ;; of the next adjacent page in env.memory, not a wasm trap.
-  ;; A future fixture pushing those limits should grow the arena.
+  ;; These 62848 bytes are enough for realistic preview1 use. If the
+  ;; arguments or the environment need more, the arena continues in a
+  ;; new block from the embed's `cabi_realloc`. The old block is never
+  ;; freed, because the host still uses it. A block has exactly one
+  ;; page if that is enough, because an embed without `cabi_realloc`
+  ;; can only get that, see the `$ret_area` doc.
   (func $arena_alloc (param $align i32) (param $size i32) (result i32)
-    (local $cur i32) (local $ret i32)
-    ;; aligned = (arena_cur + align - 1) & ~(align - 1)
+    (local $cur i32)
+    global.get $arena_base
+    i32.eqz
+    if
+      call $ensure_ret_area
+      i32.const 2688
+      i32.add
+      global.set $arena_base
+      i32.const 62848
+      global.set $arena_size
+    end
+    ;; cur = (arena_cur + align - 1) & ~(align - 1)
     global.get $arena_cur
     local.get $align
     i32.const 1
@@ -824,19 +838,46 @@
     i32.xor
     i32.and
     local.tee $cur
-    ;; ret = $ret_area + 2688 + aligned
-    call $ensure_ret_area
-    i32.const 2688
-    i32.add
-    i32.add
-    local.set $ret
-    ;; arena_cur = aligned + size
+    global.get $arena_size
+    i32.gt_u
+    if (result i32)
+      i32.const 1
+    else
+      local.get $size
+      global.get $arena_size
+      local.get $cur
+      i32.sub
+      i32.gt_u
+    end
+    if
+      ;; It does not fit: a new block of at least one page.
+      i32.const 65536
+      local.get $size
+      i32.const 65535
+      i32.add
+      i32.const -65536
+      i32.and
+      local.get $size
+      i32.const 65536
+      i32.le_u
+      select
+      global.set $arena_size
+      i32.const 0     ;; old_ptr
+      i32.const 0     ;; old_size
+      i32.const 65536 ;; align (page)
+      global.get $arena_size
+      call $main_cabi_realloc
+      global.set $arena_base
+      i32.const 0
+      local.set $cur
+    end
     local.get $cur
     local.get $size
     i32.add
     global.set $arena_cur
-    local.get $ret)
-
+    global.get $arena_base
+    local.get $cur
+    i32.add)
   ;; Helper: drop every descriptor handle in a freshly lifted
   ;; `get-directories` list. Each `get-directories` call hands out
   ;; new `own<descriptor>` handles, so callers that only need the

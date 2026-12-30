@@ -100,7 +100,7 @@
 ;;     through a `count` / `separate` bump-arena state machine so
 ;;     the host writes strings directly into the caller's preview1
 ;;     argv_buf / env_buf (no main-heap allocation for any of these
-;;     paths).
+;;     paths, unless they do not fit into the arena).
 ;;   * `fd_prestat_get` / `fd_prestat_dir_name` — lifts
 ;;     `wasi:filesystem/preopens.get-directories` once per call into
 ;;     the bump arena (no permanent cache) and reads the i-th

@@ -29,6 +29,8 @@
     (func $fd_fdstat_set_flags (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_filestat_get"
     (func $fd_filestat_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_sizes_get"
+    (func $args_sizes_get (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit"
     (func $proc_exit (param i32)))
 
@@ -176,6 +178,14 @@
     (call $test_large_writes)
     (global.get $failed))
 
+  ;; `build.zig` passes 150 arguments with 1000 bytes each. The adapter's
+  ;; page is too small for them.
+  (func $test_args
+    (call $check (i32.const 80) (i32.eqz (call $args_sizes_get (i32.const 32) (i32.const 36))))
+    (call $check (i32.const 81) (i32.eq (i32.load (i32.const 32)) (i32.const 151)))
+    (call $check (i32.const 82) (i32.gt_u (i32.load (i32.const 36)) (i32.const 150150))))
+
   (func (export "_start")
+    (call $test_args)
     (drop (call $test))
     (call $proc_exit (global.get $failed))))
