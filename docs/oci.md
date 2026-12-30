@@ -153,10 +153,21 @@ $ zabt oci pull registry.example/team/echo@sha256:... \
     -o ./downloaded-component.wasm
 ```
 
-An explicit output file is always required. Zabt accepts one supported direct
-Wasm manifest with exactly one raw `application/wasm` layer. Layer title
-annotations never choose a filesystem path. Tar-labeled content is rejected
-and never unpacked.
+Without `-o`, the file is saved in the current directory, named after the last
+part of the repository, and `pull` prints that name:
+
+```console
+$ zabt oci pull ghcr.io/wazig-dev/visuals-python:0.1.1
+visuals-python.wasm
+```
+
+`.wasm` is not added to a repository name that already ends in it. A layout
+has no repository, so it needs `-o`, and so does a repository whose name
+Windows reserves, such as `nul`.
+
+Zabt accepts one supported direct Wasm manifest with exactly one raw
+`application/wasm` layer. Layer title annotations never choose a filesystem
+path. Tar-labeled content is rejected and never unpacked.
 
 The payload is streamed to a private staging file, size- and digest-verified,
 and atomically renamed. An existing output is refused. `--force` permits

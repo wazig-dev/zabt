@@ -432,7 +432,7 @@ pub fn build(b: *std.Build) void {
 
         const oci_help_cases = [_][2][]const u8{
             .{ "push", "Usage: zabt oci push REF FILE [options]" },
-            .{ "pull", "Usage: zabt oci pull REF -o FILE [options]" },
+            .{ "pull", "Usage: zabt oci pull REF [-o FILE] [options]" },
             .{ "copy", "Usage: zabt oci copy SOURCE DESTINATION [options]" },
             .{ "inspect", "Usage: zabt oci inspect REF [options]" },
             .{ "resolve", "Usage: zabt oci resolve REF [options]" },
@@ -589,6 +589,10 @@ pub fn build(b: *std.Build) void {
             .{
                 .args = &.{ "oci", "pull", "registry.example/team/app:tag", "-o", "out/" },
                 .diagnostic = "error: zabt oci pull: InvalidOutputFile\n",
+            },
+            .{
+                .args = &.{ "oci", "pull", "oci:layout" },
+                .diagnostic = "error: zabt oci pull: a layout has no repository to name the file after; use -o FILE\n",
             },
             .{
                 .args = &.{

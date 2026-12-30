@@ -437,6 +437,8 @@ pub fn diagnosticText(err: anyerror) []const u8 {
         error.UploadAmbiguous => "registry upload or publication could not be confirmed",
         error.LimitExceeded => "OCI operation limit exceeded",
         error.OutputExists => "output exists or cannot be replaced safely",
+        error.LayoutRequiresOutput => "a layout has no repository to name the file after; use -o FILE",
+        error.ReservedOutputName => "Windows reserves the name of this repository; use -o FILE",
         error.LocalReadFailed => "local input file could not be read",
         error.LocalWriteFailed => "local file operation failed",
         error.SecretInputFailed => "secret input could not be read",
