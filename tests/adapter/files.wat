@@ -146,10 +146,34 @@
     (call $check (i32.const 56) (i64.eq (i64.load (i32.const 128)) (i64.load (i32.const 192))))
     (call $check (i32.const 57) (i32.eqz (call $fd_close (local.get $fd)))))
 
+  ;; Preview2 only accepts 4096 bytes at once.
+  (func $test_large_writes (local $fd i32) (local $i i32)
+    (loop $next
+      (i32.store (i32.add (i32.const 65536) (local.get $i)) (local.get $i))
+      (local.set $i (i32.add (local.get $i) (i32.const 4)))
+      (br_if $next (i32.lt_u (local.get $i) (i32.const 80000))))
+    (local.set $fd (call $open (i32.const 1029) (i32.const 9) (i32.const 1)))
+    (call $iovec (i32.const 65536) (i32.const 5000))
+    (i64.store (i32.const 8) (i64.const 65536))
+    (i32.store (i32.const 16) (i32.const 70536))
+    (i32.store (i32.const 20) (i32.const 75000))
+    (call $check (i32.const 60)
+      (i32.eqz (call $fd_write (local.get $fd) (i32.const 0) (i32.const 3) (i32.const 32))))
+    (call $check (i32.const 61) (i32.eq (i32.load (i32.const 32)) (i32.const 80000)))
+    (call $check_position (i32.const 62) (local.get $fd) (i64.const 80000))
+    (local.set $i (i32.const 0))
+    (loop $next
+      (call $check_content (i32.const 63) (local.get $fd) (i64.extend_i32_u (local.get $i))
+        (i64.load (i32.add (i32.const 65536) (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 8)))
+      (br_if $next (i32.lt_u (local.get $i) (i32.const 80000))))
+    (call $check (i32.const 64) (i32.eqz (call $fd_close (local.get $fd)))))
+
   (func $test (export "zabt:adapter-test/files#test") (result i32)
     (call $test_append)
     (call $test_renumber)
     (call $test_inode_numbers)
+    (call $test_large_writes)
     (global.get $failed))
 
   (func (export "_start")

@@ -1275,7 +1275,8 @@
     end)
 
   ;; Helper: write `buf[0..len]` to `handle` via
-  ;; `blocking-write-and-flush`. Maps `stream-error` to EIO; an
+  ;; `blocking-write-and-flush`, which traps for more than 4096
+  ;; bytes. Maps `stream-error` to EIO; an
   ;; ok result returns 0. Skips zero-length writes (the canon
   ;; ABI accepts them, but preview2 hosts may surface a spurious
   ;; `closed` for an empty contents list).
@@ -1307,9 +1308,12 @@
     end)
 
   ;; Helper: stream every iovec in `iovs[0..iovs_len]` through
-  ;; `$write_one(handle, …)`, accumulating the byte count at
-  ;; `*nwritten_ptr`. Bails on the first non-zero errno but
-  ;; still publishes the partial count so wasi-libc can resume.
+  ;; `$write_one(handle, …)`, in parts of at most 4096 bytes,
+  ;; accumulating the byte count at `*nwritten_ptr`. Bails on the
+  ;; first non-zero errno. If something was written before that, this
+  ;; is a short write and returns 0, because wasi-libc ignores the
+  ;; count if there is an errno. The caller gets the error when it
+  ;; writes the rest.
   ;;
   ;; iovec layout (preview1):
   ;;   struct iovec_t { uint8_t *buf; size_t buf_len; }
@@ -1320,7 +1324,7 @@
     (param $nwritten_ptr i32)
     (result i32)
     (local $i i32) (local $total i32) (local $rec i32)
-    (local $buf i32) (local $len i32) (local $ret i32)
+    (local $buf i32) (local $len i32) (local $ret i32) (local $part i32)
     i32.const 0
     local.set $i
     i32.const 0
@@ -1343,23 +1347,44 @@
         local.get $rec
         i32.load offset=4 ;; len
         local.set $len
-        local.get $handle
-        local.get $buf
-        local.get $len
-        call $write_one
-        local.tee $ret
-        if
-          ;; stream-error: publish partial count + bail.
-          local.get $nwritten_ptr
+        loop $next_part
+          local.get $len
+          i32.const 4096
+          local.get $len
+          i32.const 4096
+          i32.lt_u
+          select
+          local.set $part
+          local.get $handle
+          local.get $buf
+          local.get $part
+          call $write_one
+          local.tee $ret
+          if
+            ;; stream-error: publish partial count + bail.
+            local.get $nwritten_ptr
+            local.get $total
+            i32.store
+            i32.const 0
+            local.get $ret
+            local.get $total
+            select
+            return
+          end
           local.get $total
-          i32.store
-          local.get $ret
-          return
+          local.get $part
+          i32.add
+          local.set $total
+          local.get $buf
+          local.get $part
+          i32.add
+          local.set $buf
+          local.get $len
+          local.get $part
+          i32.sub
+          local.tee $len
+          br_if $next_part
         end
-        local.get $total
-        local.get $len
-        i32.add
-        local.set $total
         local.get $i
         i32.const 1
         i32.add
@@ -1374,9 +1399,8 @@
 
   ;; Helper: write iovecs to a regular-file fd at byte offset
   ;; `$position`. Returns a preview1 errno (0 on success). On
-  ;; success, `*nwritten_ptr` holds the total bytes written; on
-  ;; partial-failure (`stream-error` mid-stream), `*nwritten_ptr`
-  ;; holds the bytes successfully streamed before the error.
+  ;; success, `*nwritten_ptr` holds the total bytes written, which
+  ;; is less than requested after a `stream-error` mid-stream.
   ;;
   ;; Sequence:
   ;;
@@ -1552,8 +1576,8 @@
     end
     local.set $err
     ;; Advance the per-fd tracked position by the bytes
-    ;; actually written (read back from *nwritten_ptr — set
-    ;; on both success and partial-failure paths).
+    ;; actually written (read back from *nwritten_ptr — also set
+    ;; on failure).
     local.get 3
     i32.load
     local.tee $written

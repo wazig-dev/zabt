@@ -28,7 +28,8 @@ This directory ships:
       `wasi:filesystem/types.descriptor.{write,read}-via-stream` +
       `wasi:io/streams.[method]{output,input}-stream.blocking-…`;
       `fd_write` uses `descriptor.append-via-stream` for descriptors
-      with `FDFLAGS_APPEND`;
+      with `FDFLAGS_APPEND`. Writes go to the host in parts of at most
+      4096 bytes, the limit of `blocking-write-and-flush`;
     * `fd_close` → `[resource-drop]descriptor`;
     * `fd_seek` (user-fd) → adapter-tracked position update
       (`SEEK_END` adds the size from `descriptor.stat`);
