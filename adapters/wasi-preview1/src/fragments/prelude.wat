@@ -24,6 +24,7 @@
 ;;     (fd ≥ 3) open a fresh `output-stream` via
 ;;     `descriptor.write-via-stream(position)`, stream every iovec,
 ;;     drop the stream, and advance the per-fd tracked position.
+;;     With `FDFLAGS_APPEND`, they use `descriptor.append-via-stream`.
 ;;   * `fd_pwrite` — same as user-fd `fd_write` but with explicit
 ;;     `offset` arg; does NOT advance the tracked position.
 ;;     Stdio → ESPIPE, preopens → EBADF.
@@ -35,6 +36,11 @@
 ;;   * `fd_close` — for stdio + preopens, no-op (matches wasmtime);
 ;;     for user-opened fds, drops the descriptor handle via
 ;;     `[resource-drop]descriptor` and frees the slot.
+;;   * `fd_renumber` — moves the slot. A file can also replace
+;;     fd 0, 1 or 2.
+;;   * `fd_fdstat_set_flags` — changes `FDFLAGS_APPEND`, which is
+;;     adapter-tracked. The other flags are ignored, because
+;;     preview2 0.2.6 has no descriptor-flags mutator.
 ;;   * `fd_seek` (user fds) — SET/CUR update the adapter-tracked
 ;;     position in-place (no host call). END returns `ENOTSUP`
 ;;     pending `descriptor.stat`-based size lookup. Stdio still
@@ -50,8 +56,9 @@
 ;;   * `fd_filestat_get` / `path_filestat_get` — call
 ;;     `descriptor.stat` / `.stat-at`, project the returned
 ;;     `descriptor-stat` (with optional<datetime> timestamps) into
-;;     the 64-byte preview1 `filestat` layout. dev / ino are 0
-;;     (preview2 hides them); option::none timestamps → 0 ns.
+;;     the 64-byte preview1 `filestat` layout. ino is from
+;;     `descriptor.metadata-hash` / `.metadata-hash-at`, and dev is
+;;     1 (preview2 hides both); option::none timestamps → 0 ns.
 ;;   * `fd_filestat_set_size` — pass-through to `descriptor.set-size`.
 ;;   * `fd_filestat_set_times` / `path_filestat_set_times` —
 ;;     translate preview1 fstflags bits + raw u64 ns timestamps
@@ -93,7 +100,7 @@
 ;;     through a `count` / `separate` bump-arena state machine so
 ;;     the host writes strings directly into the caller's preview1
 ;;     argv_buf / env_buf (no main-heap allocation for any of these
-;;     paths).
+;;     paths, unless they do not fit into the arena).
 ;;   * `fd_prestat_get` / `fd_prestat_dir_name` — lifts
 ;;     `wasi:filesystem/preopens.get-directories` once per call into
 ;;     the bump arena (no permanent cache) and reads the i-th
@@ -127,7 +134,8 @@
 ;;     fd_* call;
 ;;   * `wasi:filesystem/types@0.2.6.[method]descriptor.{open-at,
 ;;     read-via-stream, write-via-stream, append-via-stream,
-;;     set-size, set-times, set-times-at, stat, stat-at, get-type,
+;;     set-size, set-times, set-times-at, stat, stat-at,
+;;     metadata-hash, metadata-hash-at, get-type,
 ;;     get-flags, create-directory-at, remove-directory-at,
 ;;     unlink-file-at, symlink-at, rename-at, link-at, sync,
 ;;     sync-data, read-directory, advise, readlink-at}`,
@@ -143,18 +151,10 @@
 ;;
 ;; Still ENOSYS / not lifted:
 ;;
-;;   * `fd_fdstat_set_flags` — **permanent ENOSYS**: preview2 0.2.6
-;;     has no descriptor-flags mutator and a re-open workaround
-;;     would lose fd identity. Decided as part of
-;;     wazig-dev/zabt#179.
 ;;   * `fd_allocate` — **permanent ENOSYS**: preview2 0.2.6 has no
 ;;     `posix_fallocate` analog; `descriptor.set-size` truncates
 ;;     rather than pre-allocating. Decided as part of
 ;;     wazig-dev/zabt#180.
-;;   * `fd_renumber` — **permanent ENOSYS**: the component-model
-;;     resource table owns descriptor handle identity; there's no
-;;     "swap fd-numbers" primitive in preview2. Decided as part
-;;     of wazig-dev/zabt#180.
 ;;   * `sock_*` — ENOSYS stubs only; preview2 `wasi:sockets/*`
 ;;     lift not pursued — preview1 v3 has no socket-creation
 ;;     primitives, so the lift would be functionally moot

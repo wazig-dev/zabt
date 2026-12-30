@@ -14,7 +14,7 @@
   ;;     `buf`.
   ;;
   ;;   mode 2 (count) — every allocation comes from the bump arena
-  ;;     (`$ret_area + 32`); `align == 1` allocs additionally bump
+  ;;     (`$arena_alloc`); `align == 1` allocs additionally bump
   ;;     `$strings_sz` by `size`. Used by `args_sizes_get` /
   ;;     `environ_sizes_get` to compute argv_buf_size /
   ;;     env_buf_size without a second host call.

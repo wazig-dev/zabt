@@ -20,6 +20,15 @@ To convert a single `.wast` file to JSON + `.wasm` modules:
 $ ./zig-out/bin/zabt spec to-json input.wast
 ```
 
+## Preview1 adapter
+
+`tests/adapter/files.wat` calls the wasi-preview1 adapter. To run it with both
+adapters, with `wasmtime` in `PATH`:
+
+```console
+$ zig build adapter-regression
+```
+
 ## OCI foundation
 
 The public `zabt.oci` namespace and `zabt oci` commands have hermetic unit,

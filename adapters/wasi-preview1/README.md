@@ -27,6 +27,9 @@ This directory ships:
     * `fd_write`, `fd_pwrite`, `fd_read` →
       `wasi:filesystem/types.descriptor.{write,read}-via-stream` +
       `wasi:io/streams.[method]{output,input}-stream.blocking-…`;
+      `fd_write` uses `descriptor.append-via-stream` for descriptors
+      with `FDFLAGS_APPEND`. Writes go to the host in parts of at most
+      4096 bytes, the limit of `blocking-write-and-flush`;
     * `fd_close` → `[resource-drop]descriptor`;
     * `fd_seek` (user-fd) → adapter-tracked position update
       (`SEEK_END` adds the size from `descriptor.stat`);
@@ -34,7 +37,8 @@ This directory ships:
     * `fd_sync` / `fd_datasync` → `descriptor.{sync, sync-data}`;
     * `fd_filestat_get` / `path_filestat_get` →
       `descriptor.{stat, stat-at}` projected into preview1's
-      64-byte `filestat` layout;
+      64-byte `filestat` layout, with the inode number from
+      `descriptor.{metadata-hash, metadata-hash-at}`;
     * `fd_filestat_set_size` → `descriptor.set-size`;
     * `fd_filestat_set_times` / `path_filestat_set_times` →
       `descriptor.{set-times, set-times-at}` with preview1
@@ -42,11 +46,13 @@ This directory ships:
     * `fd_readdir` → `descriptor.read-directory` +
       `directory-entry-stream.read-directory-entry` packed into
       preview1 `dirent` records, skipping the entries before the
-      cookie;
+      cookie, with inode numbers from `descriptor.metadata-hash-at`;
     * `fd_prestat_get` / `fd_prestat_dir_name` →
       `wasi:filesystem/preopens.get-directories` (the first 31
       preopens);
-    * `path_open` → `descriptor.open-at`;
+    * `path_open` → `descriptor.open-at`. Like all functions with paths,
+      it returns `EILSEQ=25` for a path that is not valid UTF-8, because
+      preview2 hosts trap for it;
     * `path_create_directory`, `path_remove_directory`,
       `path_unlink_file`, `path_symlink`, `path_rename`,
       `path_link` → matching `descriptor.*-at` mutations;
@@ -84,17 +90,16 @@ This directory ships:
     * `random_get` → `wasi:random/random.get-random-bytes`;
     * `sched_yield` → trivial success;
     * `proc_raise` → `ENOSYS=52` (advisory; no preview2 equivalent);
-    * `fd_fdstat_set_flags` → `ENOSYS=52` permanently: preview2
-      0.2.6 has no descriptor-flags mutator and re-opening would
-      lose fd identity (wazig-dev/zabt#179, closed);
+    * `fd_fdstat_set_flags` → changes `FDFLAGS_APPEND`, which is
+      adapter-tracked. The other flags are ignored, because preview2
+      0.2.6 has no descriptor-flags mutator; stdio → `EBADF`;
     * `fd_allocate` → `ENOSYS=52` permanently: preview2 0.2.6
       has no `posix_fallocate` analog; `descriptor.set-size`
       truncates rather than pre-allocates (wazig-dev/zabt#180,
       closed);
-    * `fd_renumber` → `ENOSYS=52` permanently: the component-
-      model resource table owns descriptor handle identity so
-      no fd-swap primitive exists in preview2 0.2.6
-      (wazig-dev/zabt#180, closed);
+    * `fd_renumber` → moves the adapter's descriptor table slot, no
+      preview2 round-trip. A file can also replace fd 0, 1 or 2, which
+      `freopen` needs; preopens → `ENOTSUP`;
     * `sock_*` → `ENOSYS=52` permanently: preview1 v3 has no
       socket-creation primitives so the lift would be moot
       (wazig-dev/zabt#178, closed as won't-implement).

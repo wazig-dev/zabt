@@ -984,6 +984,41 @@ pub fn build(b: *std.Build) void {
     );
     optimize_regression_step.dependOn(&optimize_runner.step);
 
+    // ── wasi-preview1 adapter regression gate ──────────────────────────
+    // Runs `tests/adapter/files.wat` on Wasmtime with both adapters. Not in
+    // the default `test` aggregate, because it needs `wasmtime` in PATH.
+    // Not for Windows: the command line is too long for it, and files give
+    // other errors there.
+    const adapter_test_core = b.addRunArtifact(zabt_exe);
+    adapter_test_core.addArgs(&.{ "text", "parse" });
+    adapter_test_core.addFileArg(b.path("tests/adapter/files.wat"));
+    adapter_test_core.addArg("-o");
+    const adapter_test_core_wasm = adapter_test_core.addOutputFileArg("files.core.wasm");
+    const adapter_regression_step = b.step(
+        "adapter-regression",
+        "Run the wasi-preview1 adapters on Wasmtime",
+    );
+    for ([_]AdapterShape{ .command, .reactor }) |shape| {
+        const new = b.addRunArtifact(zabt_exe);
+        new.addArgs(&.{ "component", "new" });
+        if (shape == .reactor) {
+            new.addArg("--wit");
+            new.addFileArg(b.path("tests/adapter/files.wit"));
+            new.addArg("--adapt");
+            new.addPrefixedFileArg("wasi_snapshot_preview1=", adapter_wasm_reactor);
+        }
+        new.addFileArg(adapter_test_core_wasm);
+        new.addArg("-o");
+        const component = new.addOutputFileArg("files.wasm");
+
+        const run = b.addSystemCommand(&.{ "wasmtime", "run", "--dir" });
+        _ = run.addOutputDirectoryArg("files");
+        if (shape == .reactor) run.addArgs(&.{ "--invoke", "test()" });
+        run.addFileArg(component);
+        if (shape == .command) for (0..150) |_| run.addArg(&@as([1000]u8, @splat('x')));
+        run.expectStdOutEqual(if (shape == .reactor) "0\n" else "");
+        adapter_regression_step.dependOn(&run.step);
+    }
     // ── WASI WIT canonical vendoring tool ──────────────────────────────
     const vendor_wit_exe = b.addExecutable(.{
         .name = "vendor-wasi-wit",
