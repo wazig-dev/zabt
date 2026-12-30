@@ -691,6 +691,88 @@ test "pull resolves tag once supports profiles and atomically replaces only with
     }
 }
 
+test "pull without -o saves and prints a file named after the repository" {
+    const allocator = std.testing.allocator;
+    const payload = "\x00asm\x01\x00\x00\x00";
+    var package = try zabt.oci.prepareWasmArtifact(allocator, payload, .{
+        .profile = .oci,
+        .created = "2026-09-19T00:00:00Z",
+    });
+    defer package.deinit();
+    const headers = manifestHeaders(package.root_descriptor.mediaType);
+    var config_path_buffer: [256]u8 = undefined;
+    var payload_path_buffer: [256]u8 = undefined;
+    const steps = [_]Step{
+        .{
+            .path_suffix = "/v2/team/app/manifests/latest",
+            .headers = &headers,
+            .body = package.manifest_bytes,
+        },
+        .{
+            .path_suffix = blobPath(
+                &config_path_buffer,
+                package.config_descriptor.digest,
+            ),
+            .class = .blob,
+            .body = package.config_bytes,
+        },
+        .{
+            .path_suffix = blobPath(
+                &payload_path_buffer,
+                package.layer_descriptor.digest,
+            ),
+            .class = .blob,
+            .body = package.payload_bytes,
+        },
+    };
+
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const original_path = try std.process.currentPathAlloc(
+        std.testing.io,
+        allocator,
+    );
+    defer allocator.free(original_path);
+    try std.process.setCurrentDir(std.testing.io, temporary.dir);
+    defer std.process.setCurrentPath(std.testing.io, original_path) catch
+        @panic("could not restore the current directory");
+
+    const reference = "registry.example/team/app:latest";
+    for ([_][]const []const u8{
+        &.{ reference, "--no-credential-discovery" },
+        &.{ reference, "--no-credential-discovery", "--force", "--json" },
+    }, [_][]const u8{
+        "app.wasm\n",
+        "\"output\":\"app.wasm\"",
+    }) |args, expected_stdout| {
+        var backend: ScriptedBackend = .{ .steps = &steps };
+        var clock: FakeClock = .{};
+        var factory: Factory = .{ .backend = &backend, .clock = &clock };
+        var counters: runtime_mod.Counters = .{};
+        var capture: Capture = undefined;
+        capture.reset();
+        var runtime = initRuntime(&counters, &factory, &clock, &capture);
+        try pull_cmd.execute(args, &runtime);
+        try std.testing.expect(
+            std.mem.indexOf(u8, capture.stdout(), expected_stdout) != null,
+        );
+        const actual = try temporary.dir.readFileAlloc(
+            std.testing.io,
+            "app.wasm",
+            allocator,
+            .limited(64),
+        );
+        defer allocator.free(actual);
+        try std.testing.expectEqualStrings(payload, actual);
+
+        capture.reset();
+        try std.testing.expectError(
+            error.OutputExists,
+            pull_cmd.execute(&.{reference}, &runtime),
+        );
+        try std.testing.expectEqualStrings("", capture.stdout());
+    }
+}
 test "pull accepts the OCI 1.0 compatibility shape" {
     const allocator = std.testing.allocator;
     const payload = "\x00asm\x01\x00\x00\x00";

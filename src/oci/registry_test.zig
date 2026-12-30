@@ -5686,6 +5686,10 @@ const PairingRegistry = struct {
     upload_count: usize = 0,
     manifest_publication_started: bool = false,
     reject_tag_put: bool = false,
+    /// GHCR's login rule: Basic only at the token service, Bearer elsewhere.
+    token_login: bool = false,
+    /// The token service refuses the destination login the source repository.
+    refuse_source_scope: bool = false,
     last_mutation: PairingMutation = .none,
 
     fn init(
@@ -5726,10 +5730,17 @@ const PairingRegistry = struct {
         options: registry_http.BackendRequest,
     ) registry_http.BackendError!registry_http.Response {
         self.requests += 1;
+        if (options.class == .token) return self.tokenResponse(allocator, options);
         const marker = std.mem.indexOf(u8, options.url, "/v2/") orelse
             return error.ProtocolFailure;
         const target = options.url[marker..];
-        try self.requireAuthorization(target, options.authorization);
+        if (self.token_login) {
+            if (try challengeUnlessGranted(allocator, target, options)) |response| {
+                return response;
+            }
+        } else {
+            try self.requireAuthorization(target, options.authorization);
+        }
         if (std.mem.eql(u8, target, "/v2/")) {
             if (options.method != .GET) return error.ProtocolFailure;
             if (self.require_source_discovery_before_destination) {
@@ -5898,6 +5909,88 @@ const PairingRegistry = struct {
         {
             return error.ProtocolFailure;
         }
+    }
+
+    /// Like GHCR, grants only the first scope of a request.
+    fn tokenResponse(
+        self: *PairingRegistry,
+        allocator: Allocator,
+        options: registry_http.BackendRequest,
+    ) registry_http.BackendError!registry_http.Response {
+        if (!self.token_login) return error.ProtocolFailure;
+        const prefix = "http://localhost:5000/token?service=registry.local&scope=";
+        if (!std.mem.startsWith(u8, options.url, prefix)) {
+            return error.ProtocolFailure;
+        }
+        var scopes = std.mem.splitSequence(
+            u8,
+            options.url[prefix.len..],
+            "&scope=",
+        );
+        const granted = scopes.first();
+        const reader = "Basic cmVhZGVyOnNvdXJjZS1zZWNyZXQ=";
+        const writer = "Basic d3JpdGVyOmRlc3Qtc2VjcmV0";
+        const grants = [_]struct { []const u8, []const u8, []const u8 }{
+            .{ "repository%3Auser%2Fimage%3Apull", writer, "placeholder" },
+            .{ "repository%3Asource%3Apull", reader, "source-pull" },
+            .{ "repository%3Adest%3Apull", writer, "dest-pull" },
+            .{ "repository%3Adest%3Apull%2Cpush", writer, "dest-push" },
+        };
+        const refused = self.refuse_source_scope and scopes.next() != null;
+        for (grants) |grant| {
+            const scope, const login, const token = grant;
+            if (refused or !std.mem.eql(u8, granted, scope) or
+                !std.mem.eql(u8, options.authorization orelse "", login))
+            {
+                continue;
+            }
+            var body_buffer: [64]u8 = undefined;
+            const body = std.fmt.bufPrint(
+                &body_buffer,
+                "{{\"token\":\"{s}\"}}",
+                .{token},
+            ) catch return error.ProtocolFailure;
+            return registry_http.Response.initCopy(
+                allocator,
+                200,
+                &.{.{ .name = "Content-Type", .value = "application/json" }},
+                body,
+            ) catch error.OutOfMemory;
+        }
+        return registry_http.Response.initCopy(allocator, 403, &.{}, "") catch
+            error.OutOfMemory;
+    }
+
+    fn challengeUnlessGranted(
+        allocator: Allocator,
+        target: []const u8,
+        options: registry_http.BackendRequest,
+    ) registry_http.BackendError!?registry_http.Response {
+        const repository, const tokens: []const []const u8 =
+            if (std.mem.startsWith(u8, target, "/v2/source/"))
+                .{ "source", &.{"Bearer source-pull"} }
+            else if (!std.mem.startsWith(u8, target, "/v2/dest/"))
+                .{ "user/image", &.{"Bearer placeholder"} }
+            else if (options.method == .GET or options.method == .HEAD)
+                .{ "dest", &.{ "Bearer dest-pull", "Bearer dest-push" } }
+            else
+                .{ "dest", &.{"Bearer dest-push"} };
+        for (tokens) |token| {
+            if (std.mem.eql(u8, options.authorization orelse "", token)) return null;
+        }
+        var buffer: [160]u8 = undefined;
+        const challenge = std.fmt.bufPrint(
+            &buffer,
+            "Bearer realm=\"http://localhost:5000/token\"," ++
+                "service=\"registry.local\",scope=\"repository:{s}:pull\"",
+            .{repository},
+        ) catch return error.ProtocolFailure;
+        return registry_http.Response.initCopy(
+            allocator,
+            401,
+            &.{.{ .name = "WWW-Authenticate", .value = challenge }},
+            "",
+        ) catch error.OutOfMemory;
     }
 
     fn notFound(
@@ -6414,6 +6507,224 @@ test "all copy pairings support direct manifests without hidden layout networkin
         try std.testing.expectEqual(@as(usize, 0), fake.source_blob_reads);
         try std.testing.expectEqual(@as(usize, 1), fake.source_tag_reads);
         try std.testing.expectEqual(.tag, fake.last_mutation);
+    }
+}
+
+test "uploads send a push token to a registry that refuses Basic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var graph_value = try PairingGraph.init(allocator);
+    const direct = graph_value.directRoot();
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    const base = try temporaryPath(allocator, &temporary);
+    const source_layout = try std.fs.path.join(allocator, &.{ base, "source" });
+    try writePairingLayout(
+        allocator,
+        source_layout,
+        &graph_value,
+        direct,
+        "source",
+    );
+
+    {
+        var runtime: FakeRuntime = .{};
+        var fake = PairingRegistry.init(
+            std.testing.allocator,
+            &graph_value,
+            direct.descriptor.digest,
+        );
+        defer fake.deinit();
+        fake.token_login = true;
+        var destination = try pairingDestination(&fake, &runtime, "copied", base);
+        defer destination.deinit();
+        const result = try destination.copyFromLayout(
+            .{ .path = source_layout, .selection = .{ .tag = "source" } },
+            .{},
+        );
+        try std.testing.expectEqual(@as(u64, 3), result.counts.transferred);
+        try std.testing.expectEqual(@as(usize, 2), fake.upload_count);
+        try std.testing.expectEqual(.tag, fake.last_mutation);
+    }
+
+    // A mount also needs to read the source. If the token service refuses
+    // that, the blobs are uploaded instead.
+    for ([_]bool{ false, true }) |refuse_source_scope| {
+        var runtime: FakeRuntime = .{};
+        var fake = PairingRegistry.init(
+            std.testing.allocator,
+            &graph_value,
+            direct.descriptor.digest,
+        );
+        defer fake.deinit();
+        fake.token_login = true;
+        fake.refuse_source_scope = refuse_source_scope;
+        var source = try pairingSource(&fake, &runtime);
+        defer source.deinit();
+        var destination = try pairingDestination(&fake, &runtime, "copied", base);
+        defer destination.deinit();
+        const result = try source.copyToDestination(
+            .{
+                .authority = "localhost:5000",
+                .repository = "source",
+                .selection = .{ .tag = "moving" },
+            },
+            &destination,
+            .{},
+        );
+        const mounted: u64 = if (refuse_source_scope) 0 else 2;
+        try std.testing.expectEqual(mounted, result.counts.mounted);
+        try std.testing.expectEqual(3 - mounted, result.counts.transferred);
+        try std.testing.expectEqual(.tag, fake.last_mutation);
+    }
+}
+
+test "chunked upload renews an expired push token before the next chunk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const root_value = descriptor("{}", model.media_type_oci_manifest);
+    const bytes = "chunked-blob";
+    const blob_value = descriptor(bytes, "application/octet-stream");
+    const blob_path = try std.fmt.allocPrint(
+        allocator,
+        "/v2/dest/blobs/{s}",
+        .{&blob_value.digest_text},
+    );
+    const session = "/v2/dest/blobs/uploads/session";
+    const final_target = try std.fmt.allocPrint(
+        allocator,
+        "{s}?digest=sha256%3A{s}",
+        .{ session, blob_value.digest_text["sha256:".len..] },
+    );
+    const verified_headers = try headersFor(
+        allocator,
+        "application/octet-stream",
+        bytes,
+        &blob_value.digest_text,
+        &.{},
+    );
+    const push_scope = "/token?scope=repository%3Adest%3Apull%2Cpush";
+    const steps = [_]Step{
+        .{
+            .path_suffix = "/v2/",
+            .class = .registry,
+            .status = 401,
+            .headers = &.{.{
+                .name = "WWW-Authenticate",
+                .value = "Bearer realm=\"http://localhost:5000/token\"," ++
+                    "scope=\"repository:dest:pull\"",
+            }},
+        },
+        .{
+            .path_suffix = "/token?scope=repository%3Adest%3Apull",
+            .class = .token,
+            .body = "{\"token\":\"pull\"}",
+        },
+        .{ .path_suffix = "/v2/", .class = .registry },
+        .{
+            .method = .HEAD,
+            .path_suffix = blob_path,
+            .class = .blob,
+            .status = 404,
+        },
+        .{
+            .path_suffix = push_scope,
+            .class = .token,
+            .body = "{\"token\":\"push-1\",\"expires_in\":60}",
+        },
+        .{
+            .method = .POST,
+            .path_suffix = "/v2/dest/blobs/uploads/",
+            .class = .registry,
+            .status = 202,
+            .headers = &.{.{ .name = "Location", .value = session }},
+        },
+        .{
+            .method = .PATCH,
+            .path_suffix = session,
+            .class = .registry,
+            .status = 202,
+            .headers = &.{
+                .{ .name = "Location", .value = session },
+                .{ .name = "Range", .value = "0-7" },
+            },
+            .expected_body = bytes[0..8],
+            .advance_ns = 55 * std.time.ns_per_s,
+        },
+        .{
+            .path_suffix = push_scope,
+            .class = .token,
+            .body = "{\"token\":\"push-2\",\"expires_in\":60}",
+        },
+        .{
+            .method = .PATCH,
+            .path_suffix = session,
+            .class = .registry,
+            .status = 202,
+            .headers = &.{
+                .{ .name = "Location", .value = session },
+                .{ .name = "Range", .value = "0-11" },
+            },
+            .expected_body = bytes[8..],
+        },
+        .{
+            .method = .PUT,
+            .path_suffix = final_target,
+            .class = .registry,
+            .status = 201,
+            .headers = &.{.{ .name = "Location", .value = blob_path }},
+            .expected_body = "",
+        },
+        .{
+            .method = .HEAD,
+            .path_suffix = blob_path,
+            .class = .blob,
+            .headers = verified_headers.values,
+        },
+        .{
+            .path_suffix = blob_path,
+            .class = .blob,
+            .headers = verified_headers.values,
+            .body = bytes,
+        },
+    };
+    var temporary = std.testing.tmpDir(.{ .iterate = true });
+    defer temporary.cleanup();
+    var runtime: FakeRuntime = .{};
+    var fake: ScriptedBackend = .{ .runtime = &runtime, .steps = &steps };
+    var destination = try initDestination(&fake, &runtime, .{
+        .credential_policy = .{ .supplied = .{ .basic = .{
+            .username = "writer",
+            .secret = "dest-secret",
+        } } },
+        .upload_chunk_bytes = 8,
+        .spool_directory = try temporaryPath(allocator, &temporary),
+        .deadline_ns = 300 * std.time.ns_per_s,
+    });
+    defer destination.deinit();
+    try destination.prepareRoot(root_value.value(), .{ .tag = "latest" });
+    var source: BlobSource = .{ .io = std.testing.io, .bytes = bytes };
+    try std.testing.expectEqual(
+        transport.DescriptorResult.transferred,
+        try destination.ensureDescriptor(blobTransfer(
+            transport.Source.init(&source),
+            blob_value.value(),
+        )),
+    );
+    try std.testing.expectEqual(@as(usize, steps.len), fake.index);
+    for ([_]struct { usize, []const u8 }{
+        .{ 5, "Bearer push-1" },
+        .{ 6, "Bearer push-1" },
+        .{ 8, "Bearer push-2" },
+        .{ 9, "Bearer push-2" },
+    }) |expected| {
+        const index, const authorization = expected;
+        try std.testing.expectEqualStrings(
+            authorization,
+            fake.authorization(index).?,
+        );
     }
 }
 

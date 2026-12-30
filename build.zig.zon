@@ -1,6 +1,6 @@
 .{
     .name = .zabt,
-    .version = "1.0.0-beta.2",
+    .version = "1.0.0-beta.3",
     .fingerprint = 0x6c7082f38c53b507,
     .minimum_zig_version = "0.17.0",
     .paths = .{

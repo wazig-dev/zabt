@@ -686,6 +686,11 @@ pub const RequestOptions = struct {
     /// Authentication challenge handling can replay a request. Mutating
     /// registry operations disable it and surface 401 instead.
     allow_auth_replay: bool = true,
+    /// Scopes of a token to send with the first attempt, once the registry
+    /// has answered an earlier request with a Bearer challenge. Requests that
+    /// are never replayed need this. List the most important scope first,
+    /// because some token services grant only that one.
+    token_scopes: []const []const u8 = &.{},
     deadline: Deadline,
 };
 
@@ -741,6 +746,18 @@ pub const Diagnostic = struct {
     }
 };
 
+/// Where the last Bearer challenge of a registry said to get tokens.
+const TokenService = struct {
+    realm: []u8,
+    service: ?[]u8,
+
+    fn deinit(self: *TokenService, allocator: Allocator) void {
+        allocator.free(self.realm);
+        if (self.service) |value| allocator.free(value);
+        self.* = undefined;
+    }
+};
+
 pub const Client = struct {
     allocator: Allocator,
     endpoint: Endpoint,
@@ -755,6 +772,8 @@ pub const Client = struct {
     auth_context_id: u64,
     credential_generation: u64,
     base_authorization: ?auth.Authorization = null,
+    bearer_supplied: bool = false,
+    token_service: ?TokenService = null,
     last_diagnostic: ?Diagnostic = null,
 
     pub fn init(
@@ -810,11 +829,13 @@ pub const Client = struct {
             .auth_context_id = options.auth_context_id,
             .credential_generation = options.credential_generation,
             .base_authorization = base_authorization,
+            .bearer_supplied = options.authorization == .bearer,
         };
     }
 
     pub fn deinit(self: *Client) void {
         if (self.base_authorization) |*value| value.deinit(self.allocator);
+        if (self.token_service) |*value| value.deinit(self.allocator);
         self.token_cache.deinit();
         self.endpoint.deinit();
         self.* = undefined;
@@ -826,6 +847,12 @@ pub const Client = struct {
 
     pub fn lastDiagnostic(self: *const Client) ?*const Diagnostic {
         return if (self.last_diagnostic) |*value| value else null;
+    }
+
+    /// Whether `RequestOptions.token_scopes` applies: the registry has sent a
+    /// Bearer challenge, and the caller did not supply a token of its own.
+    pub fn usesTokenService(self: *const Client) bool {
+        return self.token_service != null and !self.bearer_supplied;
     }
 
     pub fn execute(self: *Client, options: RequestOptions) Error!Response {
@@ -895,6 +922,21 @@ pub const Client = struct {
         var bearer_attempts: u8 = 0;
         var dynamic_authorization: ?auth.Authorization = null;
         defer if (dynamic_authorization) |*value| value.deinit(self.allocator);
+        if (options.token_scopes.len != 0 and !authorization_stripped and
+            self.usesTokenService())
+        {
+            const token_service = self.token_service.?;
+            dynamic_authorization = try self.bearerAuthorization(
+                self.tokenKey(
+                    token_service.realm,
+                    token_service.service,
+                    options.token_scopes,
+                ),
+                options,
+                null,
+                current_origin.canonical,
+            );
+        }
 
         while (true) {
             try self.checkDeadline(options.deadline, options.class, current_origin.canonical);
@@ -1157,71 +1199,16 @@ pub const Client = struct {
                             return self.fail(err, category, options.class, 401, current_origin.canonical);
                         };
 
-                        const acquirer = self.token_acquirer orelse
-                            return self.fail(error.AuthenticationFailed, .authentication, options.class, 401, current_origin.canonical);
-                        const key: auth.TokenCacheKey = .{
-                            .context_id = self.auth_context_id,
-                            .registry_origin = self.endpoint.origin.canonical,
-                            .realm = bearer.realm,
-                            .service = bearer.service,
-                            .scopes = bearer.scopes,
-                            .credential_generation = self.credential_generation,
-                        };
+                        try self.rememberTokenService(bearer.realm, bearer.service);
+                        const key = self.tokenKey(
+                            bearer.realm,
+                            bearer.service,
+                            bearer.scopes,
+                        );
                         if (bearer_attempts != 0) self.token_cache.invalidate(key);
-                        const now_seconds = nanosecondsToSecondsSaturated(self.clock.now());
-                        const token = self.token_cache.get(now_seconds, key) orelse token: {
-                            try self.checkDeadline(
-                                options.deadline,
-                                options.class,
-                                current_origin.canonical,
-                            );
-                            var acquired = acquirer.acquire(
-                                acquirer.context,
-                                self.allocator,
-                                .{
-                                    .key = key,
-                                    .absolute_deadline_ns = options.deadline.at_ns,
-                                },
-                            ) catch |err| {
-                                const mapped = mapTokenAcquisitionError(err);
-                                return self.fail(
-                                    mapped,
-                                    if (mapped == error.DeadlineExceeded)
-                                        .deadline
-                                    else
-                                        .authentication,
-                                    options.class,
-                                    401,
-                                    current_origin.canonical,
-                                );
-                            };
-                            defer acquired.deinit(self.allocator);
-                            try self.checkDeadline(
-                                options.deadline,
-                                options.class,
-                                current_origin.canonical,
-                            );
-                            break :token self.token_cache.put(
-                                now_seconds,
-                                key,
-                                acquired,
-                                self.auth_limits,
-                            ) catch |err| return self.fail(
-                                mapAuthError(err),
-                                .authentication,
-                                options.class,
-                                401,
-                                current_origin.canonical,
-                            );
-                        };
-                        const next_authorization = auth.bearerAuthorizationAlloc(
-                            self.allocator,
-                            token,
-                            self.auth_limits,
-                        ) catch |err| return self.fail(
-                            mapAuthError(err),
-                            .authentication,
-                            options.class,
+                        const next_authorization = try self.bearerAuthorization(
+                            key,
+                            options,
                             401,
                             current_origin.canonical,
                         );
@@ -1240,6 +1227,85 @@ pub const Client = struct {
             self.last_diagnostic = null;
             return response;
         }
+    }
+
+    fn rememberTokenService(
+        self: *Client,
+        realm: []const u8,
+        service: ?[]const u8,
+    ) Error!void {
+        const owned_realm = try self.allocator.dupe(u8, realm);
+        errdefer self.allocator.free(owned_realm);
+        const owned_service = if (service) |value|
+            try self.allocator.dupe(u8, value)
+        else
+            null;
+        if (self.token_service) |*value| value.deinit(self.allocator);
+        self.token_service = .{ .realm = owned_realm, .service = owned_service };
+    }
+
+    fn tokenKey(
+        self: *const Client,
+        realm: []const u8,
+        service: ?[]const u8,
+        scopes: []const []const u8,
+    ) auth.TokenCacheKey {
+        return .{
+            .context_id = self.auth_context_id,
+            .registry_origin = self.endpoint.origin.canonical,
+            .realm = realm,
+            .service = service,
+            .scopes = scopes,
+            .credential_generation = self.credential_generation,
+        };
+    }
+
+    /// Returns a cached token, or gets one from the token service.
+    fn bearerAuthorization(
+        self: *Client,
+        key: auth.TokenCacheKey,
+        options: RequestOptions,
+        status: ?u16,
+        origin: []const u8,
+    ) Error!auth.Authorization {
+        const acquirer = self.token_acquirer orelse
+            return self.fail(error.AuthenticationFailed, .authentication, options.class, status, origin);
+        const now_seconds = nanosecondsToSecondsSaturated(self.clock.now());
+        const token = self.token_cache.get(now_seconds, key) orelse token: {
+            try self.checkDeadline(options.deadline, options.class, origin);
+            var acquired = acquirer.acquire(
+                acquirer.context,
+                self.allocator,
+                .{
+                    .key = key,
+                    .absolute_deadline_ns = options.deadline.at_ns,
+                },
+            ) catch |err| {
+                const mapped = mapTokenAcquisitionError(err);
+                return self.fail(
+                    mapped,
+                    if (mapped == error.DeadlineExceeded) .deadline else .authentication,
+                    options.class,
+                    status,
+                    origin,
+                );
+            };
+            defer acquired.deinit(self.allocator);
+            try self.checkDeadline(options.deadline, options.class, origin);
+            break :token self.token_cache.put(
+                now_seconds,
+                key,
+                acquired,
+                self.auth_limits,
+            ) catch |err|
+                return self.fail(mapAuthError(err), .authentication, options.class, status, origin);
+        };
+        return auth.bearerAuthorizationAlloc(
+            self.allocator,
+            token,
+            self.auth_limits,
+        ) catch |err|
+            return self.fail(mapAuthError(err), .authentication, options.class, status, origin);
     }
 
     fn checkDeadline(

@@ -1695,6 +1695,8 @@ pub const Destination = struct {
     mount_policy: MountPolicy,
     upload_chunk_bytes: ?u64,
     spool_directory: []u8,
+    /// Token scopes for uploads and manifest writes.
+    push_scopes: [1][]const u8,
     state_value: DestinationState = .initialized,
     root_digest: ?content.Digest = null,
     seen: std.AutoHashMap(content.Digest, SeenDescriptor),
@@ -1718,6 +1720,12 @@ pub const Destination = struct {
         errdefer remote.deinit();
         const owned_selection = try cloneSelection(allocator, selection);
         errdefer deinitSelection(allocator, owned_selection);
+        const push_scope = try std.fmt.allocPrint(
+            allocator,
+            "repository:{s}:pull,push",
+            .{remote.repository},
+        );
+        errdefer allocator.free(push_scope);
         const spool_directory = try allocator.dupe(
             u8,
             options.spool_directory orelse ".",
@@ -1730,6 +1738,7 @@ pub const Destination = struct {
             .mount_policy = options.mount_policy,
             .upload_chunk_bytes = options.upload_chunk_bytes,
             .spool_directory = spool_directory,
+            .push_scopes = .{push_scope},
             .seen = std.AutoHashMap(content.Digest, SeenDescriptor).init(allocator),
         };
     }
@@ -1758,6 +1767,12 @@ pub const Destination = struct {
         errdefer remote.deinit();
         const owned_selection = try cloneSelection(allocator, selection);
         errdefer deinitSelection(allocator, owned_selection);
+        const push_scope = try std.fmt.allocPrint(
+            allocator,
+            "repository:{s}:pull,push",
+            .{remote.repository},
+        );
+        errdefer allocator.free(push_scope);
         const spool_directory = try allocator.dupe(
             u8,
             options.spool_directory orelse ".",
@@ -1770,6 +1785,7 @@ pub const Destination = struct {
             .mount_policy = options.mount_policy,
             .upload_chunk_bytes = options.upload_chunk_bytes,
             .spool_directory = spool_directory,
+            .push_scopes = .{push_scope},
             .seen = std.AutoHashMap(content.Digest, SeenDescriptor).init(allocator),
         };
     }
@@ -1781,6 +1797,7 @@ pub const Destination = struct {
             self.allocator.free(entry.media_type);
         }
         self.seen.deinit();
+        self.allocator.free(self.push_scopes[0]);
         self.allocator.free(self.spool_directory);
         deinitSelection(self.allocator, self.selection);
         self.remote.deinit();
@@ -2299,6 +2316,7 @@ pub const Destination = struct {
             .class = .registry,
             .max_body_bytes = self.remote.limits.max_preflight_body_bytes,
             .allow_auth_replay = false,
+            .token_scopes = &self.push_scopes,
             .deadline = self.remote.deadline,
         }) catch |err| {
             if (!isAmbiguousHttpFailure(err)) {
@@ -2423,6 +2441,7 @@ pub const Destination = struct {
                 descriptor.size,
             ),
             .allow_auth_replay = false,
+            .token_scopes = &self.push_scopes,
             .deadline = self.remote.deadline,
         }) catch |err| {
             if (verification.failure) |failure| {
@@ -2547,6 +2566,7 @@ pub const Destination = struct {
                     length,
                 ),
                 .allow_auth_replay = false,
+                .token_scopes = &self.push_scopes,
                 .deadline = self.remote.deadline,
             }) catch |err| {
                 if (verification.failure) |failure| {
@@ -2621,6 +2641,7 @@ pub const Destination = struct {
             .class = .registry,
             .max_body_bytes = self.remote.limits.max_preflight_body_bytes,
             .allow_auth_replay = false,
+            .token_scopes = &self.push_scopes,
             .deadline = self.remote.deadline,
         }) catch |err| return self.resolveAmbiguousBlobWrite(
             err,
@@ -3075,6 +3096,15 @@ pub const Destination = struct {
             .{ self.remote.repository, encoded_digest, encoded_source },
         );
         defer self.allocator.free(path);
+        const source_scope = try std.fmt.allocPrint(
+            self.allocator,
+            "repository:{s}:pull",
+            .{identity.repository},
+        );
+        defer self.allocator.free(source_scope);
+        // GHCR's token service grants only the first scope, so the
+        // destination has to come before the source.
+        const token_scopes = [_][]const u8{ self.push_scopes[0], source_scope };
 
         var response = self.remote.client.execute(.{
             .method = .POST,
@@ -3082,8 +3112,16 @@ pub const Destination = struct {
             .class = .registry,
             .max_body_bytes = self.remote.limits.max_preflight_body_bytes,
             .allow_auth_replay = false,
+            .token_scopes = &token_scopes,
             .deadline = self.remote.deadline,
         }) catch |err| {
+            // The login may be allowed to push here, but not to read the
+            // source repository. An ordinary upload doesn't need the latter.
+            if (err == error.AuthenticationFailed and
+                self.remote.client.usesTokenService())
+            {
+                return .fallback;
+            }
             if (!isAmbiguousHttpFailure(err)) {
                 return self.remote.mapHttpFailure(
                     err,
@@ -3563,6 +3601,7 @@ pub const Destination = struct {
                 descriptor.size,
             ),
             .allow_auth_replay = false,
+            .token_scopes = &self.push_scopes,
             .deadline = self.remote.deadline,
         }) catch |err| {
             if (!isAmbiguousHttpFailure(err)) {

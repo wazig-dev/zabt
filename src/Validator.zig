@@ -3154,10 +3154,11 @@ fn checkTailCallResults(
 }
 
 /// A `try_table` catch clause hands its label a fixed list of values: the
-/// tag's parameters, plus the caught exception for the `_ref` variants. The
-/// label has to accept exactly that many, each a supertype of what arrives --
-/// the same rule `br` uses, which is why `(ref func)` may be delivered to a
-/// `funcref` label but not the reverse.
+/// tag's parameters, plus the caught exception for the `_ref` variants, which
+/// is `(ref exn)` because it is never null. The label has to accept exactly
+/// that many, each a supertype of what arrives -- the same rule `br` uses,
+/// which is why `(ref func)` may be delivered to a `funcref` label but not the
+/// reverse.
 fn checkCatchLabel(
     m: *const Mod.Module,
     target: *const CtrlFrame,
@@ -3170,8 +3171,10 @@ fn checkCatchLabel(
     for (0..delivered.len()) |i| {
         if (!delivered.at(i).isSubtypeOf(m, lt.at(i))) return error.TypeMismatch;
     }
-    if (with_exnref and !StackType.known(.exnref).isSubtypeOf(m, lt.at(expected_len - 1)))
-        return error.TypeMismatch;
+    if (with_exnref) {
+        const caught = StackType.fromRefType(types.RefType.abstract(false, .exn));
+        if (!caught.isSubtypeOf(m, lt.at(expected_len - 1))) return error.TypeMismatch;
+    }
 }
 
 fn labelTypes(frame: *const CtrlFrame) TypeSeq {
@@ -7367,6 +7370,38 @@ test "try_table _ref clauses append an exnref to what the label receives" {
     );
     defer all_ref_empty.deinit();
     try std.testing.expectError(error.TypeMismatch, validate(&all_ref_empty, .{}));
+}
+
+test "try_table _ref clauses deliver a non-null exception reference" {
+    const alloc = std.testing.allocator;
+    const Parser = @import("text/Parser.zig");
+
+    var catch_ref = try Parser.parseModule(alloc,
+        \\(module (tag $e (param i32))
+        \\  (func (block $l (result i32 (ref exn))
+        \\    (try_table (catch_ref $e $l)) (unreachable)) (drop) (drop)))
+    );
+    defer catch_ref.deinit();
+    try validate(&catch_ref, .{});
+
+    var catch_all_ref = try Parser.parseModule(alloc,
+        \\(module
+        \\  (func (local exnref)
+        \\    (block $l (result (ref exn))
+        \\      (try_table (catch_all_ref $l)) (unreachable))
+        \\    (local.set 0)))
+    );
+    defer catch_all_ref.deinit();
+    try validate(&catch_all_ref, .{});
+
+    // An exception reference is still not any other reference.
+    var wrong_heap = try Parser.parseModule(alloc,
+        \\(module
+        \\  (func (block $l (result (ref func))
+        \\    (try_table (catch_all_ref $l)) (unreachable)) (drop)))
+    );
+    defer wrong_heap.deinit();
+    try std.testing.expectError(error.TypeMismatch, validate(&wrong_heap, .{}));
 }
 
 test "a try_table catch label is resolved in the enclosing context" {

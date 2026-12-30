@@ -5,14 +5,16 @@ const output = @import("oci_output.zig");
 const runtime_mod = @import("oci_runtime.zig");
 
 pub const usage =
-    "Usage: zabt oci pull REF -o FILE [options]\n" ++
+    "Usage: zabt oci pull REF [-o FILE] [options]\n" ++
     "\n" ++
     "Pull one supported direct Wasm artifact from a registry or OCI layout.\n" ++
-    "The explicit output is atomically published and is not overwritten unless\n" ++
-    "--force is specified. OCI layer titles are never used as paths.\n" ++
+    "Without -o, an artifact from a registry is saved in the current directory\n" ++
+    "as the last part of its repository plus .wasm, and that name is printed.\n" ++
+    "The output is atomically published and is not overwritten unless --force\n" ++
+    "is specified. OCI layer titles are never used as paths.\n" ++
     "\n" ++
     "Options:\n" ++
-    "  -o, --output FILE                 Output filename (required)\n" ++
+    "  -o, --output FILE                 Output filename (required for a layout)\n" ++
     "  --force                           Atomically replace one regular file\n" ++
     "  --json                            Emit the versioned JSON result\n" ++
     options.endpoint_help;
@@ -20,7 +22,8 @@ pub const usage =
 pub const Options = struct {
     reference_text: []const u8,
     reference: zabt.oci.Reference,
-    output_file: []const u8,
+    /// Null to name the file after the repository.
+    output_file: ?[]const u8,
     force: bool = false,
     json: bool = false,
     endpoint: ?options.EndpointOptions,
@@ -29,7 +32,8 @@ pub const Options = struct {
 pub const Error = options.Error || zabt.oci.reference.Error ||
     output.ExecutionError || error{
     MissingReference,
-    MissingOutput,
+    LayoutRequiresOutput,
+    ReservedOutputName,
     UnexpectedArgument,
 };
 
@@ -72,16 +76,44 @@ pub fn parseArgs(args: []const []const u8) Error!Options {
     }
 
     const requested = reference_text orelse return error.MissingReference;
-    const output_file_value = output_file orelse return error.MissingOutput;
     const parsed = try zabt.oci.parseReference(requested, .source);
+    if (output_file == null) switch (parsed) {
+        .layout => return error.LayoutRequiresOutput,
+        .registry => |registry| if (isReservedOnWindows(
+            std.fs.path.basenamePosix(registry.repository),
+        )) return error.ReservedOutputName,
+    };
     return .{
         .reference_text = requested,
         .reference = parsed,
-        .output_file = output_file_value,
+        .output_file = output_file,
         .force = force,
         .json = json,
         .endpoint = try endpoint_builder.finish(parsed),
     };
+}
+
+/// The last part of a repository, with `.wasm` unless it already ends in it.
+/// Repository parts can't hold `..` or a backslash, so this names a file in
+/// the current directory.
+fn defaultOutputFileAlloc(
+    allocator: std.mem.Allocator,
+    repository: []const u8,
+) error{OutOfMemory}![]u8 {
+    const name = std.fs.path.basenamePosix(repository);
+    const extension = if (std.mem.endsWith(u8, name, ".wasm")) "" else ".wasm";
+    return std.mem.concat(allocator, u8, &.{ name, extension });
+}
+
+/// Windows opens a device for these names, whatever extension follows.
+fn isReservedOnWindows(name: []const u8) bool {
+    const stem = name[0 .. std.mem.indexOfScalar(u8, name, '.') orelse name.len];
+    for ([_][]const u8{ "con", "prn", "aux", "nul" }) |device| {
+        if (std.mem.eql(u8, stem, device)) return true;
+    }
+    return stem.len == 4 and stem[3] >= '1' and stem[3] <= '9' and
+        (std.mem.startsWith(u8, stem, "com") or
+            std.mem.startsWith(u8, stem, "lpt"));
 }
 
 pub fn execute(
@@ -89,12 +121,21 @@ pub fn execute(
     runtime: *runtime_mod.Runtime,
 ) Error!void {
     const parsed = try parseArgs(args);
+    var default_output_file: ?[]u8 = null;
+    defer if (default_output_file) |value| runtime.allocator.free(value);
+    const output_file = parsed.output_file orelse blk: {
+        default_output_file = try defaultOutputFileAlloc(
+            runtime.allocator,
+            parsed.reference.registry.repository,
+        );
+        break :blk default_output_file.?;
+    };
     const extraction_options: zabt.oci.ExtractionOptions = .{
         .force = parsed.force,
     };
     zabt.oci.preflightExtractionOutput(
         runtime.io,
-        parsed.output_file,
+        output_file,
         extraction_options,
     ) catch |err| return output.mapLocalWriteError(err);
 
@@ -112,6 +153,7 @@ pub fn execute(
             try pullResolved(
                 runtime,
                 parsed,
+                output_file,
                 resolved.canonical_reference,
                 immutable_source.asTransport(),
                 resolved.descriptor,
@@ -137,6 +179,7 @@ pub fn execute(
             try pullResolved(
                 runtime,
                 parsed,
+                output_file,
                 canonical,
                 source.asTransport(),
                 resolved.descriptor,
@@ -150,6 +193,7 @@ pub fn execute(
 fn pullResolved(
     runtime: *runtime_mod.Runtime,
     parsed: Options,
+    output_file: []const u8,
     canonical: []const u8,
     source: zabt.oci.Source,
     root_descriptor: zabt.oci.Descriptor,
@@ -172,7 +216,7 @@ fn pullResolved(
         source,
         root_descriptor,
         manifest_bytes,
-        parsed.output_file,
+        output_file,
         extraction_options,
     ) catch |err| return output.mapLocalWriteError(err);
     if (manifest.layers.len != 1) return error.UnsupportedContent;
@@ -187,9 +231,18 @@ fn pullResolved(
             .config = output.descriptor(manifest.config),
             .payload = output.descriptor(payload),
             .profile = output.profileText(result.profile),
-            .output = parsed.output_file,
+            .output = output_file,
             .size = result.bytes_written,
         }) catch return error.CommittedButReportingFailed;
+    } else if (parsed.output_file == null) {
+        const line = std.fmt.allocPrint(
+            runtime.allocator,
+            "{s}\n",
+            .{output_file},
+        ) catch return error.CommittedButReportingFailed;
+        defer runtime.allocator.free(line);
+        output.writeText(runtime, line) catch
+            return error.CommittedButReportingFailed;
     }
 }
 
@@ -203,7 +256,7 @@ test "pull parses registry or layout and exactly one output filename" {
         "app.wasm",
     });
     try std.testing.expect(tagged.reference == .registry);
-    try std.testing.expectEqualStrings("app.wasm", tagged.output_file);
+    try std.testing.expectEqualStrings("app.wasm", tagged.output_file.?);
     try std.testing.expect(!tagged.force);
 
     const immutable = try parseArgs(&.{
@@ -223,14 +276,47 @@ test "pull parses registry or layout and exactly one output filename" {
     try std.testing.expect(layout.endpoint == null);
 }
 
+test "pull names the file after the repository without -o" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "ghcr.io/wazig-dev/visuals-python:0.1.1", "visuals-python.wasm" },
+        .{ "registry.example/team/echo@" ++ digest, "echo.wasm" },
+        .{ "registry.example/app:tag", "app.wasm" },
+        .{ "registry.example/team/echo.wasm:v1", "echo.wasm" },
+        .{ "registry.example/nul/com10:v1", "com10.wasm" },
+    };
+    for (cases) |case| {
+        const reference_text, const expected = case;
+        const parsed = try parseArgs(&.{reference_text});
+        try std.testing.expect(parsed.output_file == null);
+        const actual = try defaultOutputFileAlloc(
+            std.testing.allocator,
+            parsed.reference.registry.repository,
+        );
+        defer std.testing.allocator.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    for ([_][]const u8{
+        "registry.example/team/nul:v1",
+        "registry.example/team/aux.v2:v1",
+        "registry.example/team/com1.wasm:v1",
+    }) |reserved| {
+        try std.testing.expectError(
+            error.ReservedOutputName,
+            parseArgs(&.{reserved}),
+        );
+        _ = try parseArgs(&.{ reserved, "-o", "app.wasm" });
+    }
+}
+
 test "pull rejects missing duplicate directory-like and extra outputs" {
     try std.testing.expectError(
         error.MissingSelection,
         parseArgs(&.{ "registry.example/team/app", "-o", "app.wasm" }),
     );
     try std.testing.expectError(
-        error.MissingOutput,
-        parseArgs(&.{"registry.example/team/app:tag"}),
+        error.LayoutRequiresOutput,
+        parseArgs(&.{"oci:layout"}),
     );
     try std.testing.expectError(
         error.DuplicateOption,
