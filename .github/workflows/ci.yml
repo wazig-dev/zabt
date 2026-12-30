@@ -94,3 +94,6 @@ jobs:
       - name: Run optimize regression suite
         run: zig build optimize-regression -Doptimize-require-wasmtime
 
+      - name: Run the preview1 adapters
+        run: zig build adapter-regression
+

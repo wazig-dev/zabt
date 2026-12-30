@@ -175,11 +175,9 @@
     (func $descriptor_write_via_stream (type $read_via_stream_sig)))
 
   ;; `[method]descriptor.append-via-stream(self) ->
-  ;; result<own<output-stream>, error-code>`. Declared for completeness
-  ;; (the encoded WIT world advertises it) but the current adapter
-  ;; routes all writes through `write-via-stream`; preview1
-  ;; `FDFLAGS_APPEND` semantics are deferred — wasi-libc emulates
-  ;; them by tracking offset on the guest side anyway.
+  ;; result<own<output-stream>, error-code>` backing preview1
+  ;; `fd_write` for descriptors with `FDFLAGS_APPEND`. Preview2 has no
+  ;; such flag, so the adapter keeps it in the descriptor's table slot.
   (import "wasi:filesystem/types@0.2.6"
     "[method]descriptor.append-via-stream"
     (func $descriptor_append_via_stream (type $descriptor_void_sig)))
@@ -219,6 +217,22 @@
   (import "wasi:filesystem/types@0.2.6"
     "[method]descriptor.stat"
     (func $descriptor_stat (type $descriptor_void_sig)))
+
+  ;; `[method]descriptor.metadata-hash(self) ->
+  ;; result<metadata-hash-value, error-code>` backing the inode number
+  ;; in preview1 `fd_filestat_get`. 24-byte ret-area, align 8: tag u8 at
+  ;; 0, payload at 8, which is either `{ lower: u64, upper: u64 }` or a
+  ;; single `error-code` byte. Read by `$hashed_ino`.
+  (import "wasi:filesystem/types@0.2.6"
+    "[method]descriptor.metadata-hash"
+    (func $descriptor_metadata_hash (type $descriptor_void_sig)))
+
+  ;; `[method]descriptor.metadata-hash-at(self, path-flags: u8,
+  ;; path: string)`, the same for preview1 `path_filestat_get` and
+  ;; `fd_readdir`.
+  (import "wasi:filesystem/types@0.2.6"
+    "[method]descriptor.metadata-hash-at"
+    (func $descriptor_metadata_hash_at (type $descriptor_stat_at_sig)))
 
   ;; `[method]descriptor.get-type(self) -> result<descriptor-type,
   ;; error-code>` backing preview1 `fd_fdstat_get` (fd ≥ 3 branch).
@@ -411,14 +425,16 @@
   ;;
   ;; Page layout (64 KiB):
   ;;
-  ;;   0..512      short-lived ret-slots (above). Bodies address
+  ;;   0..464      short-lived ret-slots (above). Bodies address
   ;;               result areas at various offsets inside this
   ;;               region (e.g. `stat-at` results at +32, 104 bytes),
   ;;               so it must stay clear of persistent state.
+  ;;   464..512    3 slots like those below for fds 0, 1 and 2, used
+  ;;               after `fd_renumber` has put a file there.
   ;;   512..2560   `$descriptor_table` — 128 × 16-byte slots for
   ;;               user-opened fds. Each slot is:
   ;;                 offset 0  i32 descriptor handle (-1 = free)
-  ;;                 offset 4  pad
+  ;;                 offset 4  i32 `FDFLAGS_APPEND`, or 0
   ;;                 offset 8  u64 file position (advanced by
   ;;                           `fd_read` / set by `fd_seek`)
   ;;               Mapped to preview1 fd = `3 + n_preopens + slot`.
@@ -500,19 +516,25 @@
   ;; for user-opened fds. Each slot:
   ;;
   ;;   offset 0  i32  descriptor handle (or `-1` = free)
-  ;;   offset 4  i32  pad
+  ;;   offset 4  i32  `FDFLAGS_APPEND` (1), or 0; preview2 has no such
+  ;;                  flag, so this is purely adapter-side state
   ;;   offset 8  u64  file position (advanced by `fd_read`,
   ;;                  written by `fd_seek`; preview2 has no
   ;;                  `seek` method on descriptor, so the position
   ;;                  is purely adapter-side state)
   ;;
+  ;; The 3 slots before the table (`$ret_area + 464`) are the same for
+  ;; fds 0, 1 and 2, so that `freopen` can redirect them. There, `-1`
+  ;; means that the fd is still the standard stream, and `-2` that the
+  ;; program has closed the file that replaced it.
+  ;;
   ;; Slots are initialised lazily — the `cabi_realloc` allocation
   ;; that backs `$ret_area` returns uninitialised memory, so a
   ;; fresh write pass is required to install `-1` sentinels in the
   ;; handle slot of every entry. `$descriptor_table_inited` is the
-  ;; gate for that pass. Position bytes are not pre-cleared; they
+  ;; gate for that pass. Flags and position are not pre-cleared; they
   ;; only matter after a successful `$alloc_fd_slot`, and
-  ;; `$path_open` zeroes them right after allocation.
+  ;; `$path_open` sets them right after allocation.
   (global $descriptor_table_inited (mut i32) (i32.const 0))
 
   ;; Set once `$ensure_preopens` has lifted and cached the preopen
@@ -925,10 +947,10 @@
     local.get $n)
 
   ;; Helper: return the base of the `$descriptor_table`, initialising
-  ;; the handle slot (offset 0) of every entry to `-1` on first
-  ;; call. The position slot (offset 8) is left uninitialised; it
-  ;; only matters after a successful `$alloc_fd_slot`, and
-  ;; `$path_open` zeroes it right after allocation.
+  ;; the handle slot (offset 0) of every entry, and of the 3 slots for
+  ;; stdio before it, to `-1` on first call. The rest is left
+  ;; uninitialised; it only matters after a successful
+  ;; `$alloc_fd_slot`, and `$path_open` sets it right after allocation.
   (func $ensure_descriptor_table (result i32)
     (local $base i32) (local $i i32)
     call $ensure_ret_area
@@ -938,13 +960,13 @@
     global.get $descriptor_table_inited
     i32.eqz
     if
-      i32.const 0
+      i32.const -3               ;; the slots for fds 0, 1 and 2
       local.set $i
       block $done
         loop $next
           local.get $i
           i32.const 128
-          i32.ge_u
+          i32.ge_s
           br_if $done
           local.get $base
           local.get $i
@@ -952,7 +974,7 @@
           i32.shl
           i32.add
           i32.const -1
-          i32.store offset=0       ;; handle ← -1; position bytes left as-is
+          i32.store offset=0       ;; handle ← -1; the rest is left as-is
           local.get $i
           i32.const 1
           i32.add
@@ -968,8 +990,8 @@
   ;; Helper: find the first free slot in `$descriptor_table`, write
   ;; `handle` into its handle field, and return the slot index.
   ;; Returns `-1` if the table is full (caller maps to `ENFILE=41`
-  ;; after dropping the handle). The position field is left
-  ;; untouched; callers (`$path_open`) zero it explicitly after a
+  ;; after dropping the handle). The flags and position fields are left
+  ;; untouched; callers (`$path_open`) set them explicitly after a
   ;; successful allocation.
   (func $alloc_fd_slot (param $handle i32) (result i32)
     (local $base i32) (local $i i32) (local $entry i32)
@@ -1053,6 +1075,64 @@
     local.get $ec  i32.const 36  i32.eq         if i32.const 75 return end ;; cross-device → EXDEV
     i32.const 29) ;; default → EIO
 
+  ;; Helper: return the address of the slot of `fd`, whether it is in
+  ;; use or not. Returns 0 if `fd` has none, because it is a preopen or
+  ;; out of range.
+  (func $fd_slot_addr (param $fd i32) (result i32)
+    (local $slot i32)
+    local.get $fd
+    i32.const 3
+    i32.sub
+    local.set $slot                      ;; -3, -2 and -1 for stdio
+    local.get $fd
+    i32.const 3
+    i32.ge_u
+    if
+      local.get $slot
+      call $ensure_preopens
+      i32.sub
+      local.tee $slot
+      i32.const 128
+      i32.ge_u                           ;; preopens are negative here
+      if
+        i32.const 0
+        return
+      end
+    end
+    call $ensure_descriptor_table
+    local.get $slot
+    i32.const 4                          ;; slot stride 16 = 1 << 4
+    i32.shl
+    i32.add)
+
+  ;; Helper: whether `fd` is 0, 1 or 2 and no file has replaced the
+  ;; standard stream.
+  (func $is_std_stream (param $fd i32) (result i32)
+    local.get $fd
+    i32.const 3
+    i32.lt_u
+    if (result i32)
+      local.get $fd
+      call $fd_slot_addr
+      i32.load offset=0
+      i32.const -1
+      i32.eq
+    else
+      i32.const 0
+    end)
+
+  ;; Helper: mark the slot of `fd`, whose handle was dropped or moved,
+  ;; as unused. Fds 0, 1 and 2 do not become the standard stream again.
+  (func $free_fd_slot (param $fd i32) (param $slot_addr i32)
+    local.get $slot_addr
+    i32.const -2
+    i32.const -1
+    local.get $fd
+    i32.const 3
+    i32.lt_u
+    select
+    i32.store offset=0)
+
   ;; Helper: resolve a preview1 `fd` to a preview2 descriptor handle.
   ;; Writes the handle at `*out_handle_ptr` and the lifted preopen
   ;; count at `*out_n_preopens_ptr` (used by callers that then need
@@ -1073,9 +1153,10 @@
   ;; address of the 16-byte `$descriptor_table` slot at
   ;; `*out_slot_addr_ptr`. For preopens we write `0` to
   ;; `*out_slot_addr_ptr` (no slot — preopens are not seekable and
-  ;; have no adapter-tracked position). Returns 0 on success, the
-  ;; preview1 errno on failure (in which case the out-pointers are
-  ;; untouched).
+  ;; have no adapter-tracked position). Fds 0, 1 and 2 are EBADF, unless
+  ;; `$fd_renumber` has replaced them. Returns 0 on success, the
+  ;; preview1 errno on failure (in which case the handle and the slot
+  ;; address are untouched).
   ;;
   ;; Multi-output via out-pointers because zabt's validator
   ;; currently rejects multi-result function signatures (see the
@@ -1091,20 +1172,19 @@
     (param $out_n_preopens_ptr i32)
     (param $out_slot_addr_ptr i32)
     (result i32)
-    (local $ra i32) (local $idx i32) (local $list_ptr i32)
-    (local $list_len i32) (local $entry i32) (local $handle i32)
-    (local $tbl i32) (local $slot i32) (local $slot_addr i32)
+    (local $ra i32) (local $idx i32)
+    (local $list_len i32) (local $handle i32)
+    (local $slot_addr i32)
     local.get $fd
-    i32.const 3
-    i32.sub
-    local.set $idx
-    local.get $idx
-    i32.const 0
-    i32.lt_s
+    call $is_std_stream
     if
       i32.const 8                       ;; EBADF for stdio
       return
     end
+    local.get $fd
+    i32.const 3
+    i32.sub
+    local.set $idx
     ;; Resolve preopens (cached after the first lift).
     call $ensure_preopens
     local.set $list_len
@@ -1137,29 +1217,22 @@
       i32.const 0
       return
     end
-    ;; user fd: slot = idx - list_len; bounds check; table lookup.
-    local.get $idx
-    local.get $list_len
-    i32.sub
-    local.tee $slot
-    i32.const 128
-    i32.ge_u
+    ;; user fd: bounds check; table lookup.
+    local.get $fd
+    call $fd_slot_addr
+    local.tee $slot_addr
+    i32.eqz
     if
       i32.const 0  global.set $arena_cur
       i32.const 0  global.set $strings_sz
       i32.const 8                       ;; EBADF — past max user fds
       return
     end
-    call $ensure_descriptor_table
-    local.get $slot
-    i32.const 4                          ;; slot stride 16 = 1 << 4
-    i32.shl
-    i32.add
-    local.tee $slot_addr
+    local.get $slot_addr
     i32.load offset=0
     local.tee $handle
-    i32.const -1
-    i32.eq
+    i32.const 0
+    i32.lt_s
     if
       i32.const 0  global.set $arena_cur
       i32.const 0  global.set $strings_sz
@@ -1308,13 +1381,8 @@
   ;; Sequence:
   ;;
   ;;   1. Open a fresh `output-stream` via
-  ;;      `descriptor.write-via-stream(handle, position)`. On
-  ;;      `error-code`, map to errno and return.
-  ;;   2. Iterate iovecs through `$write_iovecs(stream, …)`.
-  ;;   3. Drop the stream via `[resource-drop]output-stream` so the
-  ;;      host releases its per-call buffering — important when the
-  ;;      caller does many small writes back-to-back.
-  ;;   4. Return the iovec write's errno.
+  ;;      `descriptor.write-via-stream(handle, position)`.
+  ;;   2. Write the iovecs with `$write_new_stream`.
   ;;
   ;; The caller (`$fd_write` user-fd branch / `$fd_pwrite`) is
   ;; responsible for advancing the per-fd tracked position in the
@@ -1325,13 +1393,50 @@
     (param $handle i32) (param $position i64)
     (param $iovs i32) (param $iovs_len i32) (param $nwritten_ptr i32)
     (result i32)
-    (local $ra i32) (local $stream i32) (local $err i32)
+    (local $ra i32)
     call $ensure_ret_area
     local.set $ra
     local.get $handle
     local.get $position
     local.get $ra
     call $descriptor_write_via_stream
+    local.get $iovs
+    local.get $iovs_len
+    local.get $nwritten_ptr
+    call $write_new_stream)
+
+  ;; Helper: the same, but at the end of the file, through
+  ;; `descriptor.append-via-stream(handle)`.
+  (func $write_at_end
+    (param $handle i32)
+    (param $iovs i32) (param $iovs_len i32) (param $nwritten_ptr i32)
+    (result i32)
+    (local $ra i32)
+    call $ensure_ret_area
+    local.set $ra
+    local.get $handle
+    local.get $ra
+    call $descriptor_append_via_stream
+    local.get $iovs
+    local.get $iovs_len
+    local.get $nwritten_ptr
+    call $write_new_stream)
+
+  ;; Helper: write iovecs to the stream that `write-via-stream` or
+  ;; `append-via-stream` has just returned at `$ret_area`.
+  ;;
+  ;;   1. On `error-code`, map to errno and return.
+  ;;   2. Iterate iovecs through `$write_iovecs(stream, …)`.
+  ;;   3. Drop the stream via `[resource-drop]output-stream` so the
+  ;;      host releases its per-call buffering — important when the
+  ;;      caller does many small writes back-to-back.
+  ;;   4. Return the iovec write's errno.
+  (func $write_new_stream
+    (param $iovs i32) (param $iovs_len i32) (param $nwritten_ptr i32)
+    (result i32)
+    (local $ra i32) (local $stream i32) (local $err i32)
+    call $ensure_ret_area
+    local.set $ra
     ;; ret-area: tag(u8) at 0, payload(i32) at 4. tag=0 → ok with
     ;; output-stream handle in payload; tag=1 → err with error-code
     ;; ordinal in payload.
@@ -1373,98 +1478,129 @@
   ;; stream, and advance the slot's tracked position by total
   ;; bytes written. Mirrors `$fd_read`'s shape (one stream churn
   ;; per preview1 call). Preopens are not writeable → EBADF.
+  ;; With `FDFLAGS_APPEND`, use `descriptor.append-via-stream` instead,
+  ;; and move the tracked position to the end of the file.
   ;;
   ;; fd 0 (stdin) and any unmatched fd return EBADF.
   (func $fd_write (type $fd_write_sig)
     (local $handle i32) (local $ra i32) (local $slot_addr i32)
     (local $position i64) (local $err i32) (local $written i32)
-    block $bad_fd
-      local.get 0   ;; fd
+    local.get 0   ;; fd
+    call $is_std_stream
+    if
+      local.get 0
+      i32.eqz
+      if
+        i32.const 8                      ;; EBADF — stdin is not writeable
+        return
+      end
+      local.get 0
       i32.const 1
       i32.eq
-      if
+      if (result i32)
         call $get_stdout_cached
-        local.set $handle
       else
-        local.get 0
-        i32.const 2
-        i32.eq
-        if
-          call $get_stderr_cached
-          local.set $handle
-        else
-          local.get 0
-          i32.const 3
-          i32.lt_u
-          if
-            br $bad_fd               ;; fd 0 (stdin) — not writeable
-          end
-          ;; User-opened fd path. Resolve to (handle, slot_addr);
-          ;; preopens (slot_addr == 0) → EBADF since they're
-          ;; directories, not writeable streams.
-          call $ensure_ret_area
-          local.set $ra
-          local.get 0
-          local.get $ra                      ;; out_handle_ptr
-          local.get $ra  i32.const 4 i32.add ;; out_n_preopens_ptr
-          local.get $ra  i32.const 8 i32.add ;; out_slot_addr_ptr
-          call $resolve_fd
-          local.tee $err
-          if  local.get $err  return  end
-          local.get $ra
-          i32.load offset=8
-          local.tee $slot_addr
-          i32.eqz
-          if  br $bad_fd  end
-          local.get $ra
-          i32.load offset=0
-          local.set $handle
-          local.get $slot_addr
-          i64.load offset=8
-          local.set $position
-          local.get $handle
-          local.get $position
-          local.get 1   ;; iovs
-          local.get 2   ;; iovs_len
-          local.get 3   ;; nwritten_ptr
-          call $write_at_position
-          local.set $err
-          ;; Advance the per-fd tracked position by the bytes
-          ;; actually written (read back from *nwritten_ptr — set
-          ;; on both success and partial-failure paths).
-          local.get 3
-          i32.load
-          local.set $written
-          local.get $slot_addr
-          local.get $position
-          local.get $written
-          i64.extend_i32_u
-          i64.add
-          i64.store offset=8
-          local.get $err
-          return
-        end
+        call $get_stderr_cached
       end
-      local.get $handle
       local.get 1   ;; iovs
       local.get 2   ;; iovs_len
       local.get 3   ;; nwritten_ptr
       call $write_iovecs
       return
     end
-    i32.const 8) ;; EBADF
-
+    ;; User-opened fd path. Resolve to (handle, slot_addr);
+    ;; preopens (slot_addr == 0) → EBADF since they're
+    ;; directories, not writeable streams.
+    call $ensure_ret_area
+    local.set $ra
+    local.get 0
+    local.get $ra                      ;; out_handle_ptr
+    local.get $ra  i32.const 4 i32.add ;; out_n_preopens_ptr
+    local.get $ra  i32.const 8 i32.add ;; out_slot_addr_ptr
+    call $resolve_fd
+    local.tee $err
+    if  local.get $err  return  end
+    local.get $ra
+    i32.load offset=8
+    local.tee $slot_addr
+    i32.eqz
+    if
+      i32.const 8                        ;; EBADF
+      return
+    end
+    local.get $ra
+    i32.load offset=0
+    local.set $handle
+    local.get $slot_addr
+    i64.load offset=8
+    local.set $position
+    local.get $slot_addr
+    i32.load offset=4                    ;; FDFLAGS_APPEND
+    if (result i32)
+      local.get $handle
+      local.get 1   ;; iovs
+      local.get 2   ;; iovs_len
+      local.get 3   ;; nwritten_ptr
+      call $write_at_end
+    else
+      local.get $handle
+      local.get $position
+      local.get 1   ;; iovs
+      local.get 2   ;; iovs_len
+      local.get 3   ;; nwritten_ptr
+      call $write_at_position
+    end
+    local.set $err
+    ;; Advance the per-fd tracked position by the bytes
+    ;; actually written (read back from *nwritten_ptr — set
+    ;; on both success and partial-failure paths).
+    local.get 3
+    i32.load
+    local.tee $written
+    i32.eqz
+    if
+      local.get $err
+      return
+    end
+    local.get $slot_addr
+    i32.load offset=4
+    if
+      ;; The write started at the end of the file, wherever that was, so
+      ;; the end is now the position (`descriptor.stat` result area at
+      ;; $ra+128, record at +8, size at record+16).
+      local.get $handle
+      local.get $ra  i32.const 128  i32.add
+      call $descriptor_stat
+      local.get $ra
+      i32.load8_u offset=128
+      i32.eqz
+      if
+        local.get $slot_addr
+        local.get $ra
+        i64.load offset=152
+        i64.store offset=8
+        local.get $err
+        return
+      end
+    end
+    local.get $slot_addr
+    local.get $position
+    local.get $written
+    i64.extend_i32_u
+    i64.add
+    i64.store offset=8
+    local.get $err)
   ;; preview1 `fd_pwrite(fd, iovs, iovs_len, offset, nwritten_ptr)
   ;; -> errno`. POSIX `pwrite` semantics — writes at the explicit
-  ;; `offset` without touching the per-fd position. Stdio returns
+  ;; `offset` without touching the per-fd position, also with
+  ;; `FDFLAGS_APPEND`. Stdio returns
   ;; ESPIPE (matches `fd_seek` stdio behaviour); preopens / unknown
   ;; user fds return EBADF.
   (func $fd_pwrite (type $fd_pwrite_sig)
     (local $ra i32) (local $handle i32) (local $slot_addr i32)
     (local $err i32)
     local.get 0
-    i32.const 3
-    i32.lt_u
+    call $is_std_stream
     if
       i32.const 70                       ;; ESPIPE for stdio
       return
@@ -1675,7 +1811,8 @@
   ;; preview1 `fd_close(fd) -> errno`.
   ;;
   ;;   fd 0..2 (stdio)            → success (close-stdio is a no-op
-  ;;                                in preview1; matches wasmtime).
+  ;;                                in preview1; matches wasmtime),
+  ;;                                unless a file has replaced it.
   ;;   fd in preopen range         → success (preopens are owned by
   ;;                                the host and are immortal for the
   ;;                                process lifetime; closing them is
@@ -1689,61 +1826,47 @@
   ;; descriptor handle and `n_preopens` for the user-fd offset
   ;; computation in one go.
   (func $fd_close (type $fd_close_sig)
-    (local $ra i32) (local $idx i32) (local $list_len i32)
-    (local $slot i32) (local $tbl i32) (local $entry i32)
-    (local $handle i32)
+    (local $entry i32) (local $handle i32)
     local.get 0
-    i32.const 3
-    i32.sub
-    local.tee $idx
-    i32.const 0
-    i32.lt_s
+    call $is_std_stream
     if
       i32.const 0                       ;; stdio close: no-op
       return
     end
+    local.get 0
+    i32.const 3
+    i32.sub
     ;; Resolve preopens (cached) to learn n_preopens.
     call $ensure_preopens
-    local.set $list_len
-    local.get $idx
-    local.get $list_len
     i32.lt_u
     if
       i32.const 0                       ;; preopen close: no-op
       return
     end
-    ;; user fd: slot = idx - list_len; bounds check; drop + clear.
-    local.get $idx
-    local.get $list_len
-    i32.sub
-    local.tee $slot
-    i32.const 128
-    i32.ge_u
+    ;; user fd: bounds check; drop + clear.
+    local.get 0
+    call $fd_slot_addr
+    local.tee $entry
+    i32.eqz
     if
       i32.const 8                       ;; EBADF
       return
     end
-    call $ensure_descriptor_table
-    local.get $slot
-    i32.const 4                          ;; slot stride 16 = 1 << 4
-    i32.shl
-    i32.add
-    local.tee $entry
+    local.get $entry
     i32.load offset=0
     local.tee $handle
-    i32.const -1
-    i32.eq
+    i32.const 0
+    i32.lt_s
     if
       i32.const 8                       ;; EBADF — slot already free
       return
     end
     local.get $handle
     call $descriptor_drop
+    local.get 0
     local.get $entry
-    i32.const -1
-    i32.store offset=0
+    call $free_fd_slot
     i32.const 0)
-
   ;; preview1 `path_open(dirfd, dirflags, path_ptr, path_len,
   ;; oflags, fs_rights_base, fs_rights_inheriting, fdflags,
   ;; opened_fd_ptr) -> errno`.
@@ -1767,13 +1890,13 @@
   ;;
   ;; `fs_rights_inheriting` is advisory in preview1 with no preview2
   ;; equivalent; silently ignored, matching wasmtime.
-  ;; `FDFLAGS_APPEND` and `FDFLAGS_NONBLOCK` are deferred to a
-  ;; later subphase (they would require `descriptor.set-flags` and
-  ;; per-call `read` vs `blocking-read` selection).
+  ;; `FDFLAGS_APPEND` is kept in the slot for `$fd_write`.
+  ;; `FDFLAGS_NONBLOCK` is deferred to a later subphase (it would
+  ;; require per-call `read` vs `blocking-read` selection).
   (func $path_open (type $path_open_sig)
     (local $dir_handle i32) (local $n_preopens i32) (local $err i32)
     (local $path_flags i32) (local $open_flags i32) (local $desc_flags i32)
-    (local $rights_lo i32) (local $ra i32)
+    (local $rights_lo i32) (local $ra i32) (local $slot_addr i32)
     (local $tag i32) (local $payload i32) (local $slot i32)
     ;; 1. Resolve dirfd. Use offsets in the short-lived ret-slot
     ;;    (0..32) for the three out-pointers (handle, n_preopens,
@@ -1907,15 +2030,21 @@
       i32.const 41
       return
     end
-    ;; 5b. Zero the position slot for the new fd. `$alloc_fd_slot`
-    ;;     writes only the handle field; the position bytes carry
-    ;;     stale garbage from a previous fd_close or from the
-    ;;     uninitialised cabi_realloc page.
+    ;; 5b. Set the flags and zero the position for the new fd.
+    ;;     `$alloc_fd_slot` writes only the handle field; the other
+    ;;     bytes carry stale garbage from a previous fd_close or from
+    ;;     the uninitialised cabi_realloc page.
     call $ensure_descriptor_table
     local.get $slot
     i32.const 4
     i32.shl
     i32.add
+    local.tee $slot_addr
+    local.get 7                         ;; fdflags
+    i32.const 1                         ;; FDFLAGS_APPEND
+    i32.and
+    i32.store offset=4
+    local.get $slot_addr
     i64.const 0
     i64.store offset=8
     ;; 6. *opened_fd_ptr = 3 + n_preopens + slot.
@@ -1958,8 +2087,7 @@
     (local $ra i32) (local $slot_addr i32) (local $position i64)
     (local $new_pos i64) (local $err i32)
     local.get 0
-    i32.const 3
-    i32.lt_u
+    call $is_std_stream
     if
       i32.const 70   ;; ESPIPE (stdio)
       return
@@ -2070,21 +2198,22 @@
   ;;     behavior. Tracked under wazig-dev/zabt#179.
   ;;
   ;;   fd ≥ 3 (user fd) — resolve fd → descriptor handle via
-  ;;     `$resolve_fd_handle`; call
+  ;;     `$resolve_fd`; call
   ;;     `wasi:filesystem/types.descriptor.get-type` and
   ;;     `…descriptor.get-flags`; map preview2 enum → preview1
   ;;     filetype byte via `$preview1_filetype_from_descriptor_type`;
   ;;     map preview2 descriptor-flags bitmap → preview1 fs_flags via
-  ;;     `$preview1_fs_flags_from_descriptor_flags`; synthesise
+  ;;     `$preview1_fs_flags_from_descriptor_flags` and add the
+  ;;     adapter-tracked APPEND; synthesise
   ;;     rights from the filetype via
   ;;     `$preview1_rights_{base,inheriting}_from_filetype`.
   ;;     Errors from either preview2 call map to preview1 errno
   ;;     via `$errno_from_error_code`.
   (func $fd_fdstat_get (type $fd_fdstat_get_sig)
     (local $ra i32) (local $handle i32) (local $err i32)
-    (local $filetype i32) (local $fs_flags i32)
+    (local $filetype i32) (local $fs_flags i32) (local $slot_addr i32)
     ;; ── Stdio branch (fd 0 / 1 / 2) ──
-    local.get 0  i32.const 3  i32.lt_u
+    local.get 0  call $is_std_stream
     if
       ;; Probe terminal-ness via the cached helper for this fd.
       local.get 0  i32.eqz
@@ -2129,20 +2258,20 @@
     ;; ── User-fd branch (fd ≥ 3) ──
     call $ensure_ret_area
     local.set $ra
-    ;; Reserve $ra + 12 for $resolve_fd_handle's scratch (it uses
-    ;; 0..12 of its own ret-area arg). Pass $ra + 16 as the
-    ;; out_handle_ptr; $ra + 20 onward is free for the preview2
-    ;; call ret-area.
+    ;; $ra + 20 onward is free for the preview2 call ret-area.
     local.get 0
-    local.get $ra  i32.const 16 i32.add
-    call $resolve_fd_handle
+    local.get $ra                        ;; out_handle_ptr
+    local.get $ra  i32.const 4 i32.add   ;; out_n_preopens_ptr (ignored)
+    local.get $ra  i32.const 8 i32.add   ;; out_slot_addr_ptr
+    call $resolve_fd
     local.tee $err
     if  local.get $err  return  end
     local.get $ra
-    i32.const 16
-    i32.add
-    i32.load
+    i32.load offset=0
     local.set $handle
+    local.get $ra
+    i32.load offset=8
+    local.set $slot_addr
     ;; descriptor.get-type → result<descriptor-type, error-code>
     ;; ret-area is 2 bytes at $ra+20: tag u8 at 0, payload u8 at 1.
     local.get $handle
@@ -2178,6 +2307,15 @@
     i32.load8_u offset=1
     call $preview1_fs_flags_from_descriptor_flags
     local.set $fs_flags
+    ;; APPEND is not a preview2 flag; it is in the slot, if there is one.
+    local.get $slot_addr
+    if
+      local.get $fs_flags
+      local.get $slot_addr
+      i32.load offset=4
+      i32.or
+      local.set $fs_flags
+    end
     ;; Write the fdstat record. Zero the first 8 bytes (filetype +
     ;; pad + fs_flags + pad) then overlay filetype + fs_flags.
     local.get 1
@@ -2203,24 +2341,37 @@
 
   ;; preview1 `fd_fdstat_set_flags(fd, fdflags) -> errno`.
   ;;
-  ;; **Permanent ENOSYS** — preview2 `wasi:filesystem/types@0.2.6`
-  ;; doesn't expose a "set descriptor-flags after open" operation.
-  ;; The flag bag (`descriptor-flags`) is consumed by
-  ;; `descriptor.open-at` and is fixed for the lifetime of the
-  ;; resulting handle.
+  ;; Changes `FDFLAGS_APPEND`, which is adapter-side state in the slot.
+  ;; The other flags are ignored: preview2
+  ;; `wasi:filesystem/types@0.2.6` can only set them in
+  ;; `descriptor.open-at`, and wasi-libc's `fcntl(F_SETFL)` usually
+  ;; passes the flags that it got from `fd_fdstat_get`.
+  ;; `fd_fdstat_get` reports what is really set.
   ;;
-  ;; A "re-open via `open-at` with the new flag set" workaround
-  ;; would let us preserve the flag bits, but at the cost of
-  ;; minting a new descriptor handle while the preview1 caller
-  ;; expects `fd` to keep pointing at the same underlying file
-  ;; (matters for POSIX semantics around `flock`, `seek`,
-  ;; truncation, etc.). Failing deterministically with `ENOSYS`
-  ;; is the principled choice: wasi-libc routes the error to
-  ;; `fcntl(F_SETFL)`'s errno and the program decides what to do.
-  ;;
-  ;; Decided as part of wazig-dev/zabt#179; revisit if preview2
-  ;; grows mutator support for descriptor-flags.
-  (func $fd_fdstat_set_flags (type $fd_fdstat_set_flags_sig) i32.const 52)
+  ;; Stdio → EBADF. Preopens have no slot and cannot be written to, so
+  ;; there is nothing to change.
+  (func $fd_fdstat_set_flags (type $fd_fdstat_set_flags_sig)
+    (local $ra i32) (local $err i32) (local $slot_addr i32)
+    call $ensure_ret_area
+    local.set $ra
+    local.get 0
+    local.get $ra                        ;; out_handle_ptr (ignored)
+    local.get $ra  i32.const 4 i32.add   ;; out_n_preopens_ptr (ignored)
+    local.get $ra  i32.const 8 i32.add   ;; out_slot_addr_ptr
+    call $resolve_fd
+    local.tee $err
+    if  local.get $err  return  end
+    local.get $ra
+    i32.load offset=8
+    local.tee $slot_addr
+    if
+      local.get $slot_addr
+      local.get 1
+      i32.const 1                        ;; FDFLAGS_APPEND
+      i32.and
+      i32.store offset=4
+    end
+    i32.const 0)
 
   ;; ── #180 out-of-v3-scope preview1 funcs ───────────────────────
   ;;
@@ -2240,8 +2391,7 @@
   ;;   * `path_readlink`  → `descriptor.readlink-at(path)` with
   ;;                        truncation to the caller's `buf_len`
   ;;   * `fd_allocate`    → permanent ENOSYS (no preview2 analog)
-  ;;   * `fd_renumber`    → permanent ENOSYS (component-model
-  ;;                        owns descriptor identity)
+  ;;   * `fd_renumber`    → move the slot in the descriptor table
   ;;
   ;; Tracked under wazig-dev/zabt#180.
 
@@ -2558,16 +2708,83 @@
 
   ;; preview1 `fd_renumber(fd_from, fd_to) -> errno`.
   ;;
-  ;; **Permanent ENOSYS** — the component-model resource table
-  ;; owns descriptor handle identity; there is no "swap fd
-  ;; numbers" or "duplicate-onto-fd" primitive in preview2 0.2.6
-  ;; (and neither wasi-cli nor wasi-filesystem advertise one).
-  ;; Emulating `dup2`-style semantics on top of the adapter's
-  ;; descriptor table would re-shape the host's resource ownership
-  ;; tracking in ways the canon ABI doesn't support.
+  ;; Moves the slot of `fd_from` with its handle, flags and position to
+  ;; `fd_to`, and closes what was there. The host does not notice: only
+  ;; the adapter knows about fd numbers. wasi-libc's `freopen` needs
+  ;; this, also for fds 0, 1 and 2.
   ;;
-  ;; Decided as part of wazig-dev/zabt#180.
-  (func $fd_renumber (type $fd_fdstat_get_sig) i32.const 52)
+  ;; `fd_to` need not be open, as in `dup2`. Standard streams cannot be
+  ;; moved (EBADF), and neither preopens nor what is on their fds
+  ;; (ENOTSUP), because they have no slots.
+  (func $fd_renumber (type $fd_fdstat_get_sig)
+    (local $ra i32) (local $err i32) (local $from i32) (local $to i32)
+    call $ensure_ret_area
+    local.set $ra
+    local.get 0
+    local.get 1
+    i32.eq
+    if
+      local.get 0
+      call $is_std_stream
+      if
+        i32.const 0
+        return
+      end
+      local.get 0
+      local.get $ra  i32.const 12 i32.add  ;; reserve 0..12 for $resolve_fd_handle
+      call $resolve_fd_handle
+      return
+    end
+    local.get 0
+    local.get $ra                          ;; out_handle_ptr (ignored)
+    local.get $ra  i32.const 4 i32.add     ;; out_n_preopens_ptr
+    local.get $ra  i32.const 8 i32.add     ;; out_slot_addr_ptr
+    call $resolve_fd
+    local.tee $err
+    if  local.get $err  return  end
+    local.get $ra
+    i32.load offset=8
+    local.set $from
+    local.get 1
+    call $fd_slot_addr
+    local.tee $to
+    i32.eqz
+    if
+      ;; preopen → ENOTSUP, out of range → EBADF
+      i32.const 58
+      i32.const 8
+      local.get 1
+      i32.const 3
+      i32.sub
+      local.get $ra
+      i32.load offset=4
+      i32.lt_u
+      select
+      return
+    end
+    local.get $from
+    i32.eqz
+    if
+      i32.const 58                         ;; ENOTSUP — preopen
+      return
+    end
+    local.get $to
+    i32.load offset=0
+    i32.const 0
+    i32.ge_s
+    if
+      local.get $to
+      i32.load offset=0
+      call $descriptor_drop
+    end
+    local.get $to
+    local.get $from
+    i32.const 16
+    memory.copy
+    local.get 0
+    local.get $from
+    call $free_fd_slot
+    i32.const 0)
 
   ;; Helper: resolve a preview1 fd to a descriptor handle, ignoring
   ;; whether it's a preopen or a user-fd. Returns 0 on success +
@@ -3087,9 +3304,9 @@
   ;;
   ;; preview1 APPEND / NONBLOCK / RSYNC have no preview2 source in
   ;; 0.2.6 (the open-time `descriptor-flags` set drops them), so
-  ;; the returned bits never include those. Wasi-libc emulates
-  ;; APPEND on the guest side anyway (see the comment on
-  ;; `$descriptor_append_via_stream`). Tracked under wazig-dev/zabt#179.
+  ;; the returned bits never include those. `$fd_fdstat_get` adds
+  ;; APPEND from the descriptor's slot. Tracked under
+  ;; wazig-dev/zabt#179.
   (func $preview1_fs_flags_from_descriptor_flags
     (param $df i32) (result i32)
     (local $out i32)
@@ -3154,6 +3371,21 @@
     i64.extend_i32_u
     i64.add)
 
+  ;; Helper: return the inode number from a `result<metadata-hash-value,
+  ;; error-code>` at `$result`, or 0 if it is an error. Preview2 has no
+  ;; inode numbers. The hash is different for different files, but a
+  ;; host may change it when the file changes; Wasmtime does not. The
+  ;; lower half is enough.
+  (func $hashed_ino (param $result i32) (result i64)
+    local.get $result
+    i32.load8_u offset=0
+    if (result i64)
+      i64.const 0
+    else
+      local.get $result
+      i64.load offset=8
+    end)
+
   ;; Helper: project a `descriptor-stat` record (96 bytes at
   ;; `$src`) into the 64-byte preview1 `filestat` layout at `$dst`.
   ;;
@@ -3166,20 +3398,21 @@
   ;;   offset 72: option<datetime> status-change-timestamp (24)
   ;;
   ;; preview1 filestat layout (align 8):
-  ;;   offset 0:  u64 dev (always 0)
-  ;;   offset 8:  u64 ino (always 0)
+  ;;   offset 0:  u64 dev (always 1, because preview2 does not say
+  ;;              which files are on the same device)
+  ;;   offset 8:  u64 ino (`$hashed_ino`)
   ;;   offset 16: u8  filetype + 7 pad
   ;;   offset 24: u64 nlink
   ;;   offset 32: u64 size
   ;;   offset 40: u64 atim_ns
   ;;   offset 48: u64 mtim_ns
   ;;   offset 56: u64 ctim_ns
-  (func $write_preview1_filestat (param $src i32) (param $dst i32)
+  (func $write_preview1_filestat (param $src i32) (param $dst i32) (param $ino i64)
     local.get $dst
-    i64.const 0
+    i64.const 1
     i64.store offset=0                         ;; dev
     local.get $dst
-    i64.const 0
+    local.get $ino
     i64.store offset=8                         ;; ino
     ;; filetype (preview2 → preview1) + zero the 7 pad bytes via
     ;; an i64 store at offset 16 first.
@@ -3212,7 +3445,8 @@
   ;; preview1 `fd_filestat_get(fd, filestat_ptr) -> errno` →
   ;; `descriptor.stat(handle) -> result<descriptor-stat, error-code>`.
   ;; The 104-byte stat ret-area lives in the bump arena (need 104,
-  ;; the 65536-byte arena easily fits).
+  ;; the 65536-byte arena easily fits). `descriptor.metadata-hash` gives
+  ;; the inode number; an error there does not matter.
   (func $fd_filestat_get (type $fd_filestat_get_sig)
     (local $ra i32) (local $err i32) (local $handle i32)
     (local $stat_area i32)
@@ -3241,9 +3475,14 @@
       i32.load8_u offset=8                     ;; payload byte 0 = error-code ordinal
       call $errno_from_error_code
     else
+      local.get $handle
+      local.get $stat_area  i32.const 104 i32.add
+      call $descriptor_metadata_hash
       ;; ok: descriptor-stat record starts at $stat_area + 8.
       local.get $stat_area  i32.const 8 i32.add
       local.get 1                              ;; preview1 filestat_ptr
+      local.get $stat_area  i32.const 104 i32.add
+      call $hashed_ino
       call $write_preview1_filestat
       i32.const 0
     end)
@@ -3279,8 +3518,16 @@
       i32.load8_u offset=8
       call $errno_from_error_code
     else
+      local.get $handle
+      local.get 1                              ;; lookupflags
+      local.get 2                              ;; path_ptr
+      local.get 3                              ;; path_len
+      local.get $stat_area  i32.const 104 i32.add
+      call $descriptor_metadata_hash_at
       local.get $stat_area  i32.const 8 i32.add
       local.get 4                              ;; preview1 filestat_ptr
+      local.get $stat_area  i32.const 104 i32.add
+      call $hashed_ino
       call $write_preview1_filestat
       i32.const 0
     end)
@@ -3306,7 +3553,7 @@
   ;;   offset 0:  u64 d_next   (cookie — adapter writes 1-based
   ;;                            counter so wasi-libc's resume
   ;;                            heuristic sees monotonic values)
-  ;;   offset 8:  u64 d_ino    (always 0 — preview2 hides ino)
+  ;;   offset 8:  u64 d_ino    (as `path_filestat_get` for the entry)
   ;;   offset 16: u32 d_namlen
   ;;   offset 20: u8  d_type   (preview1 filetype)
   ;;   offset 21..24: pad
@@ -3429,7 +3676,16 @@
         ;; that doesn't fit is truncated and the caller re-issues
         ;; `fd_readdir` from the last complete entry's cookie.
         local.get $ra  local.get $cookie  i64.store offset=64
-        local.get $ra  i64.const 0  i64.store offset=72        ;; ino
+        local.get $handle
+        i32.const 0                            ;; not the target of a symlink
+        local.get $name_ptr
+        local.get $name_len
+        local.get $ra  i32.const 96  i32.add
+        call $descriptor_metadata_hash_at
+        local.get $ra
+        local.get $ra  i32.const 96  i32.add
+        call $hashed_ino
+        i64.store offset=72                    ;; ino
         local.get $ra  local.get $name_len  i32.store offset=80
         local.get $ra
         local.get $dt

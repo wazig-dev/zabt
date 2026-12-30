@@ -1,0 +1,9 @@
+package zabt:adapter-test;
+
+interface files {
+  test: func() -> u32;
+}
+
+world reactor {
+  export files;
+}
