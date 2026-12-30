@@ -1397,9 +1397,9 @@
 
   ;; Helper: decode the ret-area produced by a canon-lower'd
   ;; `result<_, error-code>` call into a preview1 errno. The
-  ;; canonical layout is 8 bytes:
-  ;;   offset 0: u8 outer tag (0 = ok, 1 = err) + 3 pad bytes
-  ;;   offset 4: i32 payload — unused on tag=0, holds the
+  ;; canonical layout is 2 bytes, because `error-code` is an enum:
+  ;;   offset 0: u8 outer tag (0 = ok, 1 = err)
+  ;;   offset 1: u8 payload — unused on tag=0, holds the
   ;;             `error-code` ordinal on tag=1
   ;; ok → 0, err → `$errno_from_error_code(<ordinal>)`.
   ;;
@@ -1414,7 +1414,7 @@
     i32.load8_u
     if (result i32)
       local.get $ra
-      i32.load offset=4
+      i32.load8_u offset=1
       call $errno_from_error_code
     else
       i32.const 0
@@ -1618,7 +1618,7 @@
       i32.const 0
       i32.store
       local.get $ra
-      i32.load offset=4
+      i32.load8_u offset=4
       call $errno_from_error_code
       return
     end
@@ -1917,7 +1917,7 @@
     if
       ;; error opening stream — map error-code → errno
       local.get $ra
-      i32.load offset=4
+      i32.load8_u offset=4
       call $errno_from_error_code
       return
     end
@@ -2184,7 +2184,8 @@
     local.get $tag
     if
       ;; err: payload is the error-code ordinal.
-      local.get $payload
+      local.get $ra
+      i32.load8_u offset=4
       call $errno_from_error_code
       return
     end
@@ -2653,7 +2654,7 @@
     local.get $tag
     if
       local.get $ra
-      i32.load offset=4
+      i32.load8_u offset=4
       call $errno_from_error_code
       return
     end
@@ -3795,7 +3796,7 @@
       i32.const 0
       i32.store
       local.get $ra
-      i32.load offset=4
+      i32.load8_u offset=4
       call $errno_from_error_code
       return
     end
@@ -3834,7 +3835,7 @@
           local.get $stream
           call $directory_entry_stream_drop
           local.get $stream_ra
-          i32.load offset=4
+          i32.load8_u offset=4
           call $errno_from_error_code
           return
         end

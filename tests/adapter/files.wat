@@ -9,6 +9,14 @@
     (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_filestat_get"
     (func $path_filestat_get (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_create_directory"
+    (func $path_create_directory (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_remove_directory"
+    (func $path_remove_directory (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_unlink_file"
+    (func $path_unlink_file (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_rename"
+    (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write"
     (func $fd_write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_pwrite"
@@ -39,6 +47,7 @@
   (data (i32.const 1024) "a.txtb.txt")
   (data (i32.const 1034) "caf\e9")
   (data (i32.const 1040) "12345xxyzw!")
+  (data (i32.const 1056) "d/subef")
 
   (global $failed (mut i32) (i32.const 0))
 
@@ -178,12 +187,37 @@
       (i32.eq (call $path_open (i32.const 3) (i32.const 0) (i32.const 1034) (i32.const 4)
         (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 40)) (i32.const 25))))
 
+  (func $remove_folders
+    (drop (call $path_remove_directory (i32.const 3) (i32.const 1056) (i32.const 5)))
+    (drop (call $path_remove_directory (i32.const 3) (i32.const 1056) (i32.const 1)))
+    (drop (call $path_remove_directory (i32.const 3) (i32.const 1061) (i32.const 1))))
+
+  ;; The folders `d`, `d/sub` and `e`; `f` does not exist.
+  (func $test_error_codes
+    (call $remove_folders) ;; from a run that failed
+    (call $check (i32.const 90) (i32.eqz (call $path_create_directory (i32.const 3) (i32.const 1056) (i32.const 1))))
+    (call $check (i32.const 91) (i32.eqz (call $path_create_directory (i32.const 3) (i32.const 1056) (i32.const 5))))
+    (call $check (i32.const 92) (i32.eqz (call $path_create_directory (i32.const 3) (i32.const 1061) (i32.const 1))))
+    (call $check (i32.const 93)
+      (i32.eq (call $path_create_directory (i32.const 3) (i32.const 1056) (i32.const 1)) (i32.const 20))) ;; EEXIST
+    (call $check (i32.const 94)
+      (i32.eq (call $path_unlink_file (i32.const 3) (i32.const 1062) (i32.const 1)) (i32.const 44))) ;; ENOENT
+    (call $check (i32.const 95)
+      (i32.eq (call $path_unlink_file (i32.const 3) (i32.const 1056) (i32.const 1)) (i32.const 31))) ;; EISDIR
+    (call $check (i32.const 96)
+      (i32.eq (call $path_remove_directory (i32.const 3) (i32.const 1056) (i32.const 1)) (i32.const 55))) ;; ENOTEMPTY
+    (call $check (i32.const 97) (i32.eq
+      (call $path_rename (i32.const 3) (i32.const 1061) (i32.const 1) (i32.const 3) (i32.const 1056) (i32.const 1))
+      (i32.const 55)))
+    (call $remove_folders))
+
   (func $test (export "zabt:adapter-test/files#test") (result i32)
     (call $test_append)
     (call $test_renumber)
     (call $test_inode_numbers)
     (call $test_large_writes)
     (call $test_path)
+    (call $test_error_codes)
     (global.get $failed))
 
   ;; `build.zig` passes 150 arguments with 1000 bytes each. The adapter's
