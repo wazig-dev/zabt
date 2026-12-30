@@ -17,6 +17,10 @@
 ;;   * `proc_exit` — `wasi:cli/exit.exit-with-code(u8)` with a
 ;;     stable-`exit(result)` fallback;
 ;;   * `sched_yield` — trivial success;
+;;   * `poll_oneoff` — `wasi:io/poll.poll` with pollables from
+;;     `wasi:clocks/monotonic-clock.subscribe-{duration,instant}` for
+;;     clocks and `[method]{input,output}-stream.subscribe` for stdio.
+;;     Files are always ready; directories and closed fds → EBADF;
 ;;   * `proc_raise` — ENOSYS (no preview2 equivalent; advisory);
 ;;   * `fd_write` — stdio (fd 1/2) routes through cached
 ;;     `wasi:cli/{stdout,stderr}.get-{stdout,stderr}` handles +
@@ -33,6 +37,8 @@
 ;;     canon-lifted `list<u8>` from `input-stream.blocking-read`
 ;;     directly into the caller's iov buffer via the one-shot
 ;;     import-alloc override (mode 1). Stdio currently → EBADF.
+;;     So do files that were not opened for reading, and in `fd_write`
+;;     and `fd_pwrite` those that were not opened for writing.
 ;;   * `fd_close` — for stdio + preopens, no-op (matches wasmtime);
 ;;     for user-opened fds, drops the descriptor handle via
 ;;     `[resource-drop]descriptor` and frees the slot.
@@ -75,7 +81,9 @@
 ;;     `fs_rights_base` into the preview2 `path-flags` /
 ;;     `open-flags` / `descriptor-flags` triple, calls
 ;;     `wasi:filesystem/types.descriptor.open-at`, allocates a slot
-;;     in the user-fd descriptor table for the new handle.
+;;     in the user-fd descriptor table for the new handle. The table
+;;     has 128 slots, and gets 4096 more when they are needed; after
+;;     that → EMFILE.
 ;;   * `path_create_directory` / `path_remove_directory` /
 ;;     `path_unlink_file` — single-string mutations, pass-through
 ;;     to `descriptor.{create,remove}-directory-at` /
@@ -102,8 +110,8 @@
 ;;     argv_buf / env_buf (no main-heap allocation for any of these
 ;;     paths, unless they do not fit into the arena).
 ;;   * `fd_prestat_get` / `fd_prestat_dir_name` — lifts
-;;     `wasi:filesystem/preopens.get-directories` once per call into
-;;     the bump arena (no permanent cache) and reads the i-th
+;;     `wasi:filesystem/preopens.get-directories` once into
+;;     the bump arena, where it stays, and reads the i-th
 ;;     preopen out for `wasi-libc`'s startup walk.
 ;;   * `sock_accept` / `sock_recv` / `sock_send` / `sock_shutdown`
 ;;     — exported as ENOSYS=52 stubs so wasi-libc embeds that pull
@@ -116,11 +124,15 @@
 ;;   * `wasi:cli/exit@0.2.6` — `exit-with-code(u8)` + `exit(result)`;
 ;;   * `wasi:cli/stdout@0.2.6` / `wasi:cli/stderr@0.2.6` — handle
 ;;     factories for stdout / stderr;
+;;   * `wasi:cli/stdin@0.2.6` — the same for stdin, for `poll_oneoff`;
 ;;   * `wasi:cli/environment@0.2.6` — `get-arguments` +
 ;;     `get-environment`;
 ;;   * `wasi:io/streams@0.2.6` — `[method]output-stream.blocking-
 ;;     write-and-flush`, `[method]input-stream.blocking-read`,
+;;     `[method]{output,input}-stream.subscribe`,
 ;;     `[resource-drop]{output,input}-stream`;
+;;   * `wasi:io/poll@0.2.6` — `poll` + `[resource-drop]pollable`, for
+;;     `poll_oneoff`;
 ;;   * `wasi:io/error@0.2.6` — the resource the streams interface's
 ;;     `stream-error.last-operation-failed(own<error>)` payload
 ;;     references;
@@ -128,7 +140,8 @@
 ;;     preview1 `random_get` import;
 ;;   * `wasi:clocks/wall-clock@0.2.6.{now, resolution}` +
 ;;     `wasi:clocks/monotonic-clock@0.2.6.{now, resolution}` —
-;;     backing for the preview1 `clock_*_get` imports;
+;;     backing for the preview1 `clock_*_get` imports, and
+;;     `monotonic-clock.subscribe-{duration,instant}` for `poll_oneoff`;
 ;;   * `wasi:filesystem/preopens@0.2.6.get-directories` — backing
 ;;     for `fd_prestat_*` and dirfd resolution in every path_* /
 ;;     fd_* call;
@@ -159,17 +172,6 @@
 ;;     lift not pursued — preview1 v3 has no socket-creation
 ;;     primitives, so the lift would be functionally moot
 ;;     (wazig-dev/zabt#178 closed as won't-implement).
-;;   * `poll_oneoff` — exported as ENOSYS=52 stub. wasi-libc and
-;;     Zig's stdlib reference it as part of standard startup
-;;     imports (Zig's `std.Io.Threaded` cites it for sleep / I/O
-;;     readiness), so embeds that pull it in via linker startup
-;;     would otherwise fail at `zabt component new` time with
-;;     `MissingRequiredExport`. Programs that actually call
-;;     `poll_oneoff(2)` get the well-defined ENOSYS errno; a real
-;;     preview2 lift (CLOCK subscriptions through
-;;     `wasi:clocks/monotonic-clock.subscribe-{duration,instant}`
-;;     + `wasi:io/poll.poll`; FD subscriptions through
-;;     `wasi:io/streams.subscribe`) is deferred per wazig-dev/zabt#208.
 
 (module
   ;; ── func types ────────────────────────────────────────────────
@@ -273,11 +275,6 @@
 
   ;; preview1 poll_oneoff signature (wazig-dev/zabt#208).
   ;; poll_oneoff(in_ptr, out_ptr, nsubscriptions, nevents_ptr) -> errno
-  ;; Currently implemented as an ENOSYS=52 stub — see $poll_oneoff in
-  ;; body.wat for the rationale and follow-up plan (proper preview2
-  ;; routing through `wasi:io/poll.poll` + `wasi:clocks/monotonic-
-  ;; clock.subscribe-{duration,instant}` + `wasi:io/streams.subscribe`
-  ;; tracked separately).
   (type $poll_oneoff_sig      (func (param i32 i32 i32 i32) (result i32)))
 
   ;; preview2 import signatures (canon-lower'd by the wrapping
@@ -322,6 +319,18 @@
   ;;   result fits in flat results, so the lowered shape is
   ;;   `(func (result i64))` — no ret_area.
   (type $monotonic_clock_sig (func (result i64)))
+
+  ;; `wasi:clocks/monotonic-clock.{subscribe-instant,
+  ;;   subscribe-duration}(when: u64) -> own<pollable>`
+  (type $subscribe_clock_sig (func (param i64) (result i32)))
+
+  ;; `[method]{input,output}-stream.subscribe(self) -> own<pollable>`
+  (type $subscribe_stream_sig (func (param i32) (result i32)))
+
+  ;; `wasi:io/poll.poll(in: list<borrow<pollable>>) -> list<u32>` —
+  ;;   params are `(handles_ptr, handles_len, ret_area_ptr)`. The host
+  ;;   writes `(list_ptr, list_len)` into the ret_area.
+  (type $poll_sig (func (param i32 i32 i32)))
 
   ;; `wasi:cli/environment.{get-arguments, get-environment}` both
   ;;   canon-lower to `(func (param i32))` — a list return doesn't

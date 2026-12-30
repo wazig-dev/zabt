@@ -2,8 +2,9 @@
 ;;
 ;; `_start` runs it with the command adapter, and `files.test` with the
 ;; reactor adapter. The result is the number of the first check that failed, or 0.
-;; Fd 3 has to be a directory for the files. There is no `cabi_realloc`, so the
-;; adapter gets its memory from the fallback of `zabt component new`.
+;; Fd 3 has to be a directory for the files, and fds 4 to 43 the one with this
+;; file. There is no `cabi_realloc`, so the adapter gets its memory from the
+;; fallback of `zabt component new`.
 (module
   (import "wasi_snapshot_preview1" "path_open"
     (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -17,6 +18,16 @@
     (func $path_unlink_file (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_rename"
     (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_prestat_get"
+    (func $fd_prestat_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_prestat_dir_name"
+    (func $fd_prestat_dir_name (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "poll_oneoff"
+    (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "clock_time_get"
+    (func $clock_time_get (param i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read"
+    (func $fd_read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write"
     (func $fd_write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_pwrite"
@@ -43,11 +54,13 @@
     (func $proc_exit (param i32)))
 
   (memory (export "memory") 3)
-  ;; 0: iovecs, 32: result, 40: new fd, 64: fdstat, 128 and 192: filestats
+  ;; 0: iovecs, 32: result, 40: new fd, 64: fdstat, 128 and 192: filestats,
+  ;; 256: subscriptions, 512: events
   (data (i32.const 1024) "a.txtb.txt")
   (data (i32.const 1034) "caf\e9")
   (data (i32.const 1040) "12345xxyzw!")
   (data (i32.const 1056) "d/subef")
+  (data (i32.const 1064) "files.wat")
 
   (global $failed (mut i32) (i32.const 0))
 
@@ -57,9 +70,13 @@
 
   ;; Opens the file whose name is at `path` for reading and writing.
   (func $open (param $path i32) (param $oflags i32) (param $fdflags i32) (result i32)
+    (call $open_for (i64.const 0x42) (local.get $path) (local.get $oflags) (local.get $fdflags)))
+
+  ;; The same for reading (rights 2) or writing (0x40).
+  (func $open_for (param $rights i64) (param $path i32) (param $oflags i32) (param $fdflags i32) (result i32)
     (call $check (i32.const 1)
       (i32.eqz (call $path_open (i32.const 3) (i32.const 0) (local.get $path) (i32.const 5)
-        (local.get $oflags) (i64.const 0x42) (i64.const 0) (local.get $fdflags) (i32.const 40))))
+        (local.get $oflags) (local.get $rights) (i64.const 0) (local.get $fdflags) (i32.const 40))))
     (i32.load (i32.const 40)))
 
   (func $iovec (param $ptr i32) (param $len i32)
@@ -211,13 +228,192 @@
       (i32.const 55)))
     (call $remove_folders))
 
+  ;; A descriptor that was opened only for writing or reading: EBADF.
+  (func $test_access_modes (local $fd i32)
+    (local.set $fd (call $open_for (i64.const 0x40) (i32.const 1024) (i32.const 9) (i32.const 0)))
+    (call $write (i32.const 100) (local.get $fd) (i32.const 1040) (i32.const 5))
+    (call $seek_to_start (local.get $fd))
+    (call $check (i32.const 101)
+      (i32.eq (call $fd_read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32)) (i32.const 8)))
+    (call $check (i32.const 102)
+      (i32.eq (call $fd_pread (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32)) (i32.const 8)))
+    (call $check (i32.const 103) (i32.eqz (call $fd_close (local.get $fd))))
+    ;; With APPEND, and with nothing to write.
+    (local.set $fd (call $open_for (i64.const 2) (i32.const 1024) (i32.const 0) (i32.const 1)))
+    (call $check (i32.const 104)
+      (i32.eq (call $fd_write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32)) (i32.const 8)))
+    (call $check (i32.const 105) (i32.eqz (call $fd_fdstat_set_flags (local.get $fd) (i32.const 0))))
+    (call $check (i32.const 106)
+      (i32.eq (call $fd_write (local.get $fd) (i32.const 0) (i32.const 0) (i32.const 32)) (i32.const 8)))
+    (call $check (i32.const 107)
+      (i32.eq (call $fd_pwrite (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32)) (i32.const 8)))
+    (call $iovec (i32.const 48) (i32.const 8))
+    (call $check (i32.const 108)
+      (i32.eqz (call $fd_read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32))))
+    (call $check (i32.const 109) (i32.eq (i32.load (i32.const 32)) (i32.const 5)))
+    (call $check (i32.const 110) (i32.eqz (call $fd_close (local.get $fd))))
+    ;; As in Wasmtime's preview1, reading also works without any rights.
+    (local.set $fd (call $open_for (i64.const 0) (i32.const 1024) (i32.const 0) (i32.const 0)))
+    (call $check (i32.const 111)
+      (i32.eqz (call $fd_read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32))))
+    (call $check (i32.const 112) (i32.eqz (call $fd_close (local.get $fd)))))
+
+  ;; More files than fit into the adapter's first table.
+  (func $test_many_files (local $first i32) (local $i i32) (local $fd i32)
+    (local.set $first (call $open (i32.const 1024) (i32.const 9) (i32.const 0)))
+    (local.set $i (i32.const 1))
+    (loop $next
+      (local.set $fd (call $open (i32.const 1024) (i32.const 0) (i32.const 0)))
+      (call $check (i32.const 120) (i32.eq (local.get $fd) (i32.add (local.get $first) (local.get $i))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $i) (i32.const 300))))
+    (call $write (i32.const 121) (local.get $fd) (i32.const 1040) (i32.const 8))
+    (call $check_position (i32.const 122) (local.get $fd) (i64.const 8))
+    (call $check_position (i32.const 123) (i32.sub (local.get $fd) (i32.const 1)) (i64.const 0))
+    (call $check_position (i32.const 124) (local.get $first) (i64.const 0))
+    (call $check_content (i32.const 125) (local.get $first) (i64.const 0) (i64.const 0x7978783534333231))
+    ;; From one table to the other.
+    (call $check (i32.const 126) (i32.eqz (call $fd_renumber (local.get $fd) (local.get $first))))
+    (call $check_position (i32.const 127) (local.get $first) (i64.const 8))
+    (call $check (i32.const 128) (i32.eq (call $fd_close (local.get $fd)) (i32.const 8)))
+    (call $check (i32.const 129)
+      (i32.eq (call $fd_close (i32.add (local.get $first) (i32.const 100000))) (i32.const 8)))
+    (local.set $i (i32.const 299))
+    (loop $next
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (call $check (i32.const 130) (i32.eqz (call $fd_close (i32.add (local.get $first) (local.get $i)))))
+      (br_if $next (local.get $i))))
+
+  ;; Writes a subscription for a clock (type 0), or for a descriptor that is read
+  ;; from (1) or written to (2). `$poll` uses its index as the user data.
+  (func $subscription (param $i i32) (param $type i32) (param $id i32) (param $timeout i64) (param $flags i32)
+    (local $ptr i32)
+    (local.set $ptr (i32.add (i32.const 256) (i32.mul (local.get $i) (i32.const 48))))
+    (i64.store (local.get $ptr) (i64.extend_i32_u (local.get $i)))
+    (i64.store offset=8 (local.get $ptr) (i64.extend_i32_u (local.get $type)))
+    (i64.store offset=16 (local.get $ptr) (i64.extend_i32_u (local.get $id)))
+    (i64.store offset=24 (local.get $ptr) (local.get $timeout))
+    (i64.store offset=32 (local.get $ptr) (i64.const 0))
+    (i64.store offset=40 (local.get $ptr) (i64.extend_i32_u (local.get $flags))))
+
+  ;; `count` is the number of events, or -errno.
+  (func $poll (param $number i32) (param $subscriptions i32) (param $count i32) (local $errno i32)
+    (memory.fill (i32.const 512) (i32.const 0xaa) (i32.const 128))
+    (local.set $errno
+      (call $poll_oneoff (i32.const 256) (i32.const 512) (local.get $subscriptions) (i32.const 32)))
+    (call $check (local.get $number)
+      (i32.eq (local.get $count)
+        (select (i32.load (i32.const 32)) (i32.sub (i32.const 0) (local.get $errno)) (i32.eqz (local.get $errno))))))
+
+  (func $check_event (param $number i32) (param $i i32)
+    (param $subscription i32) (param $type i32) (param $bytes i64) (param $flags i64) (local $ptr i32)
+    (local.set $ptr (i32.add (i32.const 512) (i32.mul (local.get $i) (i32.const 32))))
+    (call $check (local.get $number) (i64.eq (i64.load (local.get $ptr)) (i64.extend_i32_u (local.get $subscription))))
+    (call $check (local.get $number) (i32.eqz (i32.load16_u offset=8 (local.get $ptr)))) ;; errno
+    (call $check (local.get $number) (i32.eq (i32.load8_u offset=10 (local.get $ptr)) (local.get $type)))
+    (call $check (local.get $number) (i64.eq (i64.load offset=16 (local.get $ptr)) (local.get $bytes)))
+    (call $check (local.get $number) (i64.eq (i64.load offset=24 (local.get $ptr)) (local.get $flags))))
+
+  (func $test_poll (local $fd i32) (local $now i64)
+    (local.set $fd (call $open (i32.const 1024) (i32.const 9) (i32.const 0)))
+    (call $write (i32.const 140) (local.get $fd) (i32.const 1040) (i32.const 8))
+    ;; Only the clock with the shorter time.
+    (call $check (i32.const 141) (i32.eqz (call $clock_time_get (i32.const 1) (i64.const 1) (i32.const 48))))
+    (local.set $now (i64.load (i32.const 48)))
+    (call $subscription (i32.const 0) (i32.const 0) (i32.const 1) (i64.const 3600000000000) (i32.const 0))
+    (call $subscription (i32.const 1) (i32.const 0) (i32.const 0) (i64.const 20000000) (i32.const 0))
+    (call $poll (i32.const 142) (i32.const 2) (i32.const 1))
+    (call $check_event (i32.const 143) (i32.const 0) (i32.const 1) (i32.const 0) (i64.const 0) (i64.const 0))
+    (call $check (i32.const 144) (i32.eqz (call $clock_time_get (i32.const 1) (i64.const 1) (i32.const 48))))
+    (call $check (i32.const 145)
+      (i64.ge_u (i64.sub (i64.load (i32.const 48)) (local.get $now)) (i64.const 20000000)))
+    ;; Points in time: now for the monotonic clock, and 1970 for the other.
+    (call $subscription (i32.const 1) (i32.const 0) (i32.const 1) (i64.load (i32.const 48)) (i32.const 1))
+    (call $subscription (i32.const 2) (i32.const 0) (i32.const 0) (i64.const 5) (i32.const 1))
+    (call $poll (i32.const 146) (i32.const 3) (i32.const 2))
+    (call $check_event (i32.const 147) (i32.const 0) (i32.const 1) (i32.const 0) (i64.const 0) (i64.const 0))
+    (call $check_event (i32.const 148) (i32.const 1) (i32.const 2) (i32.const 0) (i64.const 0) (i64.const 0))
+    ;; Files are always ready. This one is at its end, and then 3 bytes before it.
+    (call $subscription (i32.const 1) (i32.const 1) (local.get $fd) (i64.const 0) (i32.const 0))
+    (call $subscription (i32.const 2) (i32.const 2) (local.get $fd) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 149) (i32.const 3) (i32.const 2))
+    (call $check_event (i32.const 150) (i32.const 0) (i32.const 1) (i32.const 1) (i64.const 0) (i64.const 1))
+    (call $check_event (i32.const 151) (i32.const 1) (i32.const 2) (i32.const 2) (i64.const 1) (i64.const 0))
+    (call $check (i32.const 152)
+      (i32.eqz (call $fd_seek (local.get $fd) (i64.const 5) (i32.const 0) (i32.const 32))))
+    (call $poll (i32.const 153) (i32.const 3) (i32.const 2))
+    (call $check_event (i32.const 154) (i32.const 0) (i32.const 1) (i32.const 1) (i64.const 3) (i64.const 0))
+    ;; Standard error can be written to, but not read from.
+    (call $subscription (i32.const 1) (i32.const 2) (i32.const 2) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 155) (i32.const 2) (i32.const 1))
+    (call $check_event (i32.const 156) (i32.const 0) (i32.const 1) (i32.const 2) (i64.const 1) (i64.const 0))
+    (call $subscription (i32.const 1) (i32.const 1) (i32.const 2) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 157) (i32.const 2) (i32.const -8))
+    ;; Standard input is ready, because it has data or is at its end.
+    (call $subscription (i32.const 1) (i32.const 1) (i32.const 0) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 158) (i32.const 2) (i32.const 1))
+    (call $check_event (i32.const 159) (i32.const 0) (i32.const 1) (i32.const 1) (i64.const 1) (i64.const 0))
+    ;; A preopen, a closed descriptor, a clock and a type that do not exist, and nothing.
+    (call $subscription (i32.const 1) (i32.const 1) (i32.const 3) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 160) (i32.const 2) (i32.const -8))
+    (call $check (i32.const 161) (i32.eqz (call $fd_close (local.get $fd))))
+    (call $subscription (i32.const 1) (i32.const 1) (local.get $fd) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 162) (i32.const 2) (i32.const -8))
+    (call $subscription (i32.const 1) (i32.const 0) (i32.const 2) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 163) (i32.const 2) (i32.const -28))
+    (call $subscription (i32.const 1) (i32.const 3) (i32.const 0) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 164) (i32.const 2) (i32.const -28))
+    (call $poll (i32.const 165) (i32.const 0) (i32.const -28)))
+
+  ;; So many that their list does not fit into the adapter's page. All are clocks
+  ;; without a timeout. Only the first time needs more memory.
+  (func $test_poll_many (local $ptr i32) (local $size i32)
+    (local.set $ptr (i32.shl (memory.grow (i32.const 10)) (i32.const 16)))
+    (call $check (i32.const 170)
+      (i32.eqz (call $poll_oneoff (local.get $ptr) (i32.add (local.get $ptr) (i32.const 384000)) (i32.const 8000) (i32.const 32))))
+    (call $check (i32.const 171) (i32.eq (i32.load (i32.const 32)) (i32.const 8000)))
+    (local.set $size (memory.size))
+    (call $check (i32.const 172)
+      (i32.eqz (call $poll_oneoff (local.get $ptr) (i32.add (local.get $ptr) (i32.const 384000)) (i32.const 8000) (i32.const 32))))
+    (call $check (i32.const 173) (i32.eq (memory.size) (local.get $size))))
+
+  ;; More preopens than fit into the adapter's first page: `/1` to `/40`.
+  (func $test_folders
+    (call $check (i32.const 180) (i32.eqz (call $fd_prestat_get (i32.const 43) (i32.const 48))))
+    (call $check (i32.const 181) (i64.eq (i64.load (i32.const 48)) (i64.const 0x300000000)))
+    (call $check (i32.const 182)
+      (i32.eqz (call $fd_prestat_dir_name (i32.const 43) (i32.const 48) (i32.const 3))))
+    (call $check (i32.const 183) (i32.eq (i32.load (i32.const 48)) (i32.const 0x30342f))) ;; "/40"
+    (call $check (i32.const 184) (i32.eq (call $fd_prestat_get (i32.const 44) (i32.const 48)) (i32.const 8)))
+    (call $check (i32.const 185) (i32.eqz (call $path_filestat_get
+      (i32.const 43) (i32.const 0) (i32.const 1064) (i32.const 9) (i32.const 128)))))
+
+  ;; To a descriptor that is not open, in the table that the adapter only gets
+  ;; for this. The limit is 3 + 41 preopens + 4224.
+  (func $test_renumber_far (local $fd i32)
+    (local.set $fd (call $open (i32.const 1024) (i32.const 0) (i32.const 0)))
+    (call $check (i32.const 190) (i32.eqz (call $fd_renumber (local.get $fd) (i32.const 512))))
+    (call $check (i32.const 191) (i32.eq (call $fd_close (local.get $fd)) (i32.const 8)))
+    (call $check_position (i32.const 192) (i32.const 512) (i64.const 0))
+    (call $check (i32.const 193) (i32.eq (call $fd_renumber (i32.const 512) (i32.const 4268)) (i32.const 8)))
+    (call $check (i32.const 194) (i32.eq (call $fd_renumber (i32.const 512) (i32.const -1)) (i32.const 8)))
+    (call $check (i32.const 195) (i32.eqz (call $fd_renumber (i32.const 512) (i32.const 4267))))
+    (call $check (i32.const 196) (i32.eqz (call $fd_close (i32.const 4267))))
+    (call $check (i32.const 197) (i32.eq (call $fd_close (i32.const 512)) (i32.const 8))))
+
   (func $test (export "zabt:adapter-test/files#test") (result i32)
     (call $test_append)
     (call $test_renumber)
+    (call $test_renumber_far)
     (call $test_inode_numbers)
     (call $test_large_writes)
     (call $test_path)
     (call $test_error_codes)
+    (call $test_access_modes)
+    (call $test_many_files)
+    (call $test_poll)
+    (call $test_poll_many)
+    (call $test_folders)
     (global.get $failed))
 
   ;; `build.zig` passes 150 arguments with 1000 bytes each. The adapter's
