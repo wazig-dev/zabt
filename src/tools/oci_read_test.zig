@@ -1216,6 +1216,120 @@ test "sanitized diagnostics never contain supplied secrets" {
     ) == null);
 }
 
+test "authentication failures name the saved login and never show it" {
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const home = try temporary.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(home);
+    try temporary.dir.createDir(std.testing.io, ".docker", .default_dir);
+    var environment = std.process.Environ.Map.init(allocator);
+    defer environment.deinit();
+    try environment.put("HOME", home);
+
+    const separator = std.fs.path.sep_str;
+    const config = "~" ++ separator ++ ".docker" ++ separator ++ "config.json";
+    const hint = "; use --no-credential-discovery for public packages\n";
+    const cases = [_]struct { document: []const u8, expected: []const u8 }{
+        .{
+            .document = "{\"credsStore\":\"zabt-test-is-not-installed\"}",
+            .expected = "the credential helper docker-credential-zabt-test-is-not-installed from " ++
+                config ++ " was not found" ++ hint,
+        },
+        .{
+            .document = "",
+            .expected = config ++ " could not be read or is not valid" ++ hint,
+        },
+        .{
+            .document = "{\"auths\":{\"127.0.0.1:1\":{}}}",
+            .expected = config ++ " has an entry for the registry that is empty or not supported" ++ hint,
+        },
+        .{
+            .document = "{\"auths\":{\"127.0.0.1:1\":{\"identitytoken\":\"TOP_SECRET\"}}}",
+            .expected = config ++ " has an entry for the registry that is empty or not supported" ++ hint,
+        },
+    };
+    for (cases) |case| {
+        try temporary.dir.writeFile(std.testing.io, .{
+            .sub_path = ".docker/config.json",
+            .data = case.document,
+        });
+        var counters: runtime_mod.Counters = .{};
+        var capture: Capture = undefined;
+        capture.reset();
+        var runtime = runtime_mod.Runtime.initForTest(allocator, std.testing.io, &counters);
+        runtime.environment = &environment;
+        capture.attach(&runtime);
+        const result = resolve_cmd.execute(
+            &.{ "127.0.0.1:1/repo:tag", "--plain-http" },
+            &runtime,
+        );
+        try std.testing.expectError(error.AuthenticationFailed, result);
+        try output.writeDiagnostic(&runtime, "resolve", error.AuthenticationFailed);
+        const prefix = "error: zabt oci resolve: authentication failed: ";
+        try std.testing.expectStringStartsWith(capture.stderr(), prefix);
+        try std.testing.expectEqualStrings(case.expected, capture.stderr()[prefix.len..]);
+    }
+}
+
+test "a refused saved login is named only when it must be the cause" {
+    var counters: runtime_mod.Counters = .{};
+    var capture: Capture = undefined;
+    var runtime = runtime_mod.Runtime.initForTest(
+        std.testing.allocator,
+        std.testing.io,
+        &counters,
+    );
+    capture.attach(&runtime);
+
+    capture.reset();
+    runtime.source_lookup = foundLookup("/docker/config.json", "docker-credential-test");
+    runtime.source_lookup.discovered = true;
+    try output.writeDiagnostic(&runtime, "pull", error.AuthorizationDenied);
+    try std.testing.expectEqualStrings(
+        "error: zabt oci pull: authorization denied: the login is from " ++
+            "the credential helper docker-credential-test in /docker/config.json; " ++
+            "use --no-credential-discovery for public packages\n",
+        capture.stderr(),
+    );
+
+    // Either registry of a copy can have refused it.
+    capture.reset();
+    try output.writeDiagnostic(&runtime, "copy", error.AuthenticationFailed);
+    try std.testing.expectEqualStrings(
+        "error: zabt oci copy: authentication failed\n",
+        capture.stderr(),
+    );
+
+    capture.reset();
+    runtime.source_lookup.outcome = .{ .failed = error.CredentialHelperNotFound };
+    try output.writeDiagnostic(&runtime, "copy", error.AuthenticationFailed);
+    try std.testing.expectEqualStrings(
+        "error: zabt oci copy: authentication failed: the credential helper " ++
+            "docker-credential-test from /docker/config.json was not found; " ++
+            "use --source-no-credential-discovery for public packages\n",
+        capture.stderr(),
+    );
+
+    capture.reset();
+    runtime.source_lookup = .{};
+    runtime.destination_lookup = foundLookup("/caf\u{e9}/\x1b[31m\u{9b}\xff.json", "");
+    try output.writeDiagnostic(&runtime, "push", error.AuthenticationFailed);
+    try std.testing.expectEqualStrings(
+        "error: zabt oci push: authentication failed: the login is from /caf\u{e9}/?[31m??.json\n",
+        capture.stderr(),
+    );
+}
+
+fn foundLookup(path: []const u8, helper: []const u8) zabt.oci.auth.CredentialLookup {
+    var lookup: zabt.oci.auth.CredentialLookup = .{ .outcome = .found };
+    @memcpy(lookup.path_buffer[0..path.len], path);
+    lookup.path_len = path.len;
+    @memcpy(lookup.helper_buffer[0..helper.len], helper);
+    lookup.helper_len = helper.len;
+    return lookup;
+}
+
 const MappingFactory = struct {
     saw_basic: bool = false,
     saw_auth_file: bool = false,

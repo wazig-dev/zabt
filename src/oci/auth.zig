@@ -80,6 +80,7 @@ pub const Error = error{
     CredentialHelperOutputTooLarge,
     InvalidCredentialHelperOutput,
     CredentialHelperFailed,
+    CredentialHelperNotFound,
     CredentialHelperDeadlineExceeded,
     PathTooLong,
 } || Allocator.Error;
@@ -919,6 +920,10 @@ pub const ProcessResult = struct {
 
 pub const ProcessError = error{
     OutOfMemory,
+    /// The helper program is not installed.
+    NotFound,
+    /// The helper ran and has no login for the registry.
+    NoCredentials,
     Failed,
     DeadlineExceeded,
     OutputTooLarge,
@@ -926,7 +931,9 @@ pub const ProcessError = error{
 
 /// Helper execution boundary. The implementation must kill and reap the
 /// process before returning `DeadlineExceeded`, bound both stdout and stderr
-/// by `max_output`, and never include stderr in its returned error.
+/// by `max_output`, and never include stderr in its returned error. It returns
+/// `NoCredentials` only for a nonzero exit whose stdout passes
+/// `isNoCredentialsMessage`.
 pub const ProcessRunner = struct {
     context: ?*anyopaque = null,
     run: *const fn (
@@ -938,6 +945,63 @@ pub const ProcessRunner = struct {
         max_output: usize,
         timeout_ns: u64,
     ) ProcessError!ProcessResult = runProcessDefault,
+};
+
+/// Every helper built on docker-credential-helpers exits nonzero and prints
+/// this text when it has no login for the registry. Docker looks for it too.
+const no_credentials_message = "credentials not found in native keychain";
+
+pub fn isNoCredentialsMessage(stdout: []const u8) bool {
+    return std.mem.eql(
+        u8,
+        std.mem.trim(u8, stdout, &std.ascii.whitespace),
+        no_credentials_message,
+    );
+}
+
+/// Records where `resolveCredential` looked for a saved login, for error
+/// messages. It never holds a username, a secret or helper output.
+pub const CredentialLookup = struct {
+    outcome: Outcome = .none,
+    /// True for the `discover` policy, false for a file that the caller named.
+    discovered: bool = false,
+    path_buffer: [4096]u8 = undefined,
+    path_len: usize = 0,
+    helper_buffer: [128]u8 = undefined,
+    helper_len: usize = 0,
+
+    pub const Outcome = union(enum) {
+        /// No lookup, or no saved login for the registry.
+        none,
+        found,
+        failed: Error,
+    };
+
+    /// The last file that was read. Null when no file was read or its path is
+    /// too long to record.
+    pub fn path(self: *const CredentialLookup) ?[]const u8 {
+        return if (self.path_len == 0) null else self.path_buffer[0..self.path_len];
+    }
+
+    /// The program that the file names, such as `docker-credential-desktop`.
+    pub fn helper(self: *const CredentialLookup) ?[]const u8 {
+        return if (self.helper_len == 0) null else self.helper_buffer[0..self.helper_len];
+    }
+
+    fn setPath(self: *CredentialLookup, value: []const u8) void {
+        self.helper_len = 0;
+        self.path_len = 0;
+        if (value.len > self.path_buffer.len) return;
+        @memcpy(self.path_buffer[0..value.len], value);
+        self.path_len = value.len;
+    }
+
+    fn setHelper(self: *CredentialLookup, value: []const u8) void {
+        self.helper_len = 0;
+        if (value.len > self.helper_buffer.len) return;
+        @memcpy(self.helper_buffer[0..value.len], value);
+        self.helper_len = value.len;
+    }
 };
 
 pub const PathFlavor = enum {
@@ -956,6 +1020,7 @@ pub const ResolutionContext = struct {
     process: ProcessRunner = .{},
     path_flavor: PathFlavor = PathFlavor.native(),
     identity_tokens: IdentityTokenPolicy = .reject,
+    lookup: ?*CredentialLookup = null,
 };
 
 const NormalizedTarget = struct {
@@ -971,6 +1036,26 @@ const NormalizedTarget = struct {
 /// Applies the mutually exclusive credential policy. `none` and `supplied`
 /// return before inspecting environment, files, or process boundaries.
 pub fn resolveCredential(
+    allocator: Allocator,
+    policy: CredentialPolicy,
+    target: CredentialTarget,
+    context: ResolutionContext,
+    limits: Limits,
+) Error!?ResolvedCredential {
+    if (context.lookup) |lookup| lookup.* = .{ .discovered = policy == .discover };
+    const resolved = resolvePolicy(allocator, policy, target, context, limits) catch |err| {
+        if (context.lookup) |lookup| lookup.outcome = .{ .failed = err };
+        return err;
+    };
+    if (context.lookup) |lookup| {
+        if (resolved) |value| {
+            if (value.source != .supplied) lookup.outcome = .found;
+        }
+    }
+    return resolved;
+}
+
+fn resolvePolicy(
     allocator: Allocator,
     policy: CredentialPolicy,
     target: CredentialTarget,
@@ -1146,6 +1231,7 @@ fn findCredentialInFile(
     if (path.len == 0 or path.len > limits.max_path_bytes or containsUnsafeText(path)) {
         return error.InvalidAuthFile;
     }
+    if (context.lookup) |lookup| lookup.setPath(path);
     const bytes = context.files.read(
         context.files.context,
         allocator,
@@ -1191,7 +1277,7 @@ fn parseCredentialFile(
                 .string => |value| value,
                 else => return error.InvalidAuthFile,
             };
-            return try runCredentialHelper(
+            return runCredentialHelper(
                 allocator,
                 context,
                 helper,
@@ -1207,7 +1293,7 @@ fn parseCredentialFile(
             else => return error.InvalidAuthFile,
         };
         if (helper.len != 0) {
-            return try runCredentialHelper(
+            return runCredentialHelper(
                 allocator,
                 context,
                 helper,
@@ -1421,13 +1507,15 @@ fn decodeInlineBasic(
     return .{ .username = username, .secret = try allocator.dupe(u8, basic.secret) };
 }
 
+/// Returns null when the helper has no login for the registry, so that the
+/// lookup continues as for a file without a matching entry.
 fn runCredentialHelper(
     allocator: Allocator,
     context: ResolutionContext,
     helper: []const u8,
     server_key: []const u8,
     limits: Limits,
-) Error!OwnedCredential {
+) Error!?OwnedCredential {
     if (!validHelperName(helper, limits.max_helper_name_bytes)) {
         return error.InvalidCredentialHelperName;
     }
@@ -1439,6 +1527,7 @@ fn runCredentialHelper(
 
     const executable = try std.fmt.allocPrint(allocator, "docker-credential-{s}", .{helper});
     defer allocator.free(executable);
+    if (context.lookup) |lookup| lookup.setHelper(executable);
     const argv = [_][]const u8{ executable, "get" };
     const input = try allocator.alloc(u8, server_key.len + 1);
     defer secureFree(allocator, input);
@@ -1457,6 +1546,8 @@ fn runCredentialHelper(
         error.OutOfMemory => return error.OutOfMemory,
         error.OutputTooLarge => return error.CredentialHelperOutputTooLarge,
         error.DeadlineExceeded => return error.CredentialHelperDeadlineExceeded,
+        error.NotFound => return error.CredentialHelperNotFound,
+        error.NoCredentials => return null,
         error.Failed => return error.CredentialHelperFailed,
     };
     defer result.deinit(allocator);
@@ -1767,6 +1858,8 @@ fn mapProcessOutcome(outcome: anyerror!ProcessResult) ProcessError!ProcessResult
     return outcome catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.CredentialHelperOutputTooLarge => error.OutputTooLarge,
+        error.CredentialHelperNotFound => error.NotFound,
+        error.NoCredentials => error.NoCredentials,
         else => error.Failed,
     };
 }
@@ -1778,12 +1871,15 @@ fn runProcessBody(
     stdin_data: []const u8,
     max_output: usize,
 ) !ProcessResult {
-    var child = try std.process.spawn(io, .{
+    var child = std.process.spawn(io, .{
         .argv = argv,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
-    });
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.CredentialHelperNotFound,
+        else => return err,
+    };
     defer child.kill(io);
 
     var stdin = child.stdin.?;
@@ -1818,7 +1914,12 @@ fn runProcessBody(
     try streams.checkAnyError();
     const term = try child.wait(io);
     switch (term) {
-        .exited => |code| if (code != 0) return error.CredentialHelperFailed,
+        .exited => |code| if (code != 0) {
+            return if (isNoCredentialsMessage(stdout.buffered()))
+                error.NoCredentials
+            else
+                error.CredentialHelperFailed;
+        },
         else => return error.CredentialHelperFailed,
     }
     const output = try streams.toOwnedSlice(0);
@@ -2432,6 +2533,8 @@ const TestFiles = struct {
 const TestProcess = struct {
     const Outcome = enum {
         success,
+        not_found,
+        no_credentials,
         failed,
         deadline,
         too_large,
@@ -2470,6 +2573,8 @@ const TestProcess = struct {
         }
         return switch (self.outcome) {
             .success => .{ .stdout = try allocator.dupe(u8, self.stdout) },
+            .not_found => error.NotFound,
+            .no_credentials => error.NoCredentials,
             .failed => error.Failed,
             .deadline => error.DeadlineExceeded,
             .too_large => error.OutputTooLarge,
@@ -2844,6 +2949,7 @@ test "matching credential helper wins and receives only bounded stdin" {
 
 test "helper failures deadlines and unsafe identifiers never fall back inline" {
     inline for (.{
+        .{ .outcome = TestProcess.Outcome.not_found, .expected = error.CredentialHelperNotFound },
         .{ .outcome = TestProcess.Outcome.failed, .expected = error.CredentialHelperFailed },
         .{ .outcome = TestProcess.Outcome.deadline, .expected = error.CredentialHelperDeadlineExceeded },
         .{ .outcome = TestProcess.Outcome.too_large, .expected = error.CredentialHelperOutputTooLarge },
@@ -2927,6 +3033,131 @@ test "helper failures deadlines and unsafe identifiers never fall back inline" {
         ),
     );
     try std.testing.expectEqual(@as(usize, 0), bounded_process.calls);
+}
+
+test "a helper without a login continues like a file without a match" {
+    var environment = std.process.Environ.Map.init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("DOCKER_CONFIG", "/docker");
+    try environment.put("HOME", "/home/test");
+
+    const documents = [_][]const u8{
+        "{\"credsStore\":\"test\"}",
+        "{\"credHelpers\":{\"registry.example\":\"test\"},\"auths\":{\"registry.example\":{\"auth\":\"ZmFsbGJhY2s6c2VjcmV0\"}}}",
+    };
+    for (documents) |document| {
+        for ([_]bool{ false, true }) |has_next| {
+            const records = [_]TestFileRecord{
+                .{ .path = "/docker/config.json", .contents = document },
+                .{
+                    .path = "/home/test/.dockercfg",
+                    .contents = "{\"registry.example\":{\"auth\":\"dXNlcjpzZWNyZXQ=\"}}",
+                },
+            };
+            var files = TestFiles{
+                .records = if (has_next) &records else records[0..1],
+                .expected_paths = &.{
+                    "/home/test/.config/containers/auth.json",
+                    "/docker/config.json",
+                    "/home/test/.dockercfg",
+                },
+            };
+            var process = TestProcess{
+                .expected_executable = "docker-credential-test",
+                .expected_input = "registry.example\n",
+                .outcome = .no_credentials,
+            };
+            var lookup: CredentialLookup = .{};
+            var resolved = try resolveCredential(
+                std.testing.allocator,
+                .discover,
+                .{ .authority = "registry.example", .repository = "team/image" },
+                .{
+                    .io = std.testing.io,
+                    .environment = &environment,
+                    .files = files.boundary(),
+                    .process = process.boundary(),
+                    .path_flavor = .posix,
+                    .lookup = &lookup,
+                },
+                .{},
+            );
+            defer if (resolved) |*value| value.deinit(std.testing.allocator);
+            try std.testing.expectEqual(has_next, resolved != null);
+            if (resolved) |value| {
+                try std.testing.expectEqualStrings("user", value.credential.basic.username);
+                try std.testing.expectEqual(CredentialLookup.Outcome.found, lookup.outcome);
+                try std.testing.expectEqualStrings("/home/test/.dockercfg", lookup.path().?);
+                try std.testing.expect(lookup.helper() == null);
+            } else {
+                try std.testing.expectEqual(CredentialLookup.Outcome.none, lookup.outcome);
+            }
+            try std.testing.expectEqual(@as(usize, 1), process.calls);
+            try std.testing.expect(process.valid);
+            try std.testing.expect(files.valid);
+            try std.testing.expectEqual(@as(usize, 3), files.reads);
+        }
+    }
+
+    // An explicit file has no next place.
+    var files = TestFiles{
+        .records = &.{.{ .path = "/explicit.json", .contents = documents[0] }},
+        .expected_paths = &.{"/explicit.json"},
+    };
+    var process = TestProcess{
+        .expected_executable = "docker-credential-test",
+        .expected_input = "registry.example\n",
+        .outcome = .no_credentials,
+    };
+    var lookup: CredentialLookup = .{};
+    try std.testing.expectError(error.CredentialNotFound, resolveCredential(
+        std.testing.allocator,
+        .{ .auth_file = "/explicit.json" },
+        .{ .authority = "registry.example", .repository = "team/image" },
+        .{
+            .io = std.testing.io,
+            .files = files.boundary(),
+            .process = process.boundary(),
+            .lookup = &lookup,
+        },
+        .{},
+    ));
+    try std.testing.expectEqual(error.CredentialNotFound, lookup.outcome.failed);
+    try std.testing.expectEqualStrings("/explicit.json", lookup.path().?);
+    try std.testing.expectEqualStrings("docker-credential-test", lookup.helper().?);
+}
+
+test "helper process separates a missing login, a missing program and a failure" {
+    if (native_os == .windows or native_os == .wasi) return error.SkipZigTest;
+    const cases = [_]struct { argv: []const []const u8, expected: ProcessError }{
+        .{
+            .argv = &.{ "/bin/sh", "-c", "cat >/dev/null; echo 'credentials not found in native keychain'; exit 1" },
+            .expected = error.NoCredentials,
+        },
+        .{
+            .argv = &.{ "/bin/sh", "-c", "cat >/dev/null; echo 'error: credentials not found in native keychain'; exit 1" },
+            .expected = error.Failed,
+        },
+        .{
+            .argv = &.{ "/bin/sh", "-c", "cat >/dev/null; echo 'credentials not found in native keychain' >&2; exit 1" },
+            .expected = error.Failed,
+        },
+        .{
+            .argv = &.{"docker-credential-zabt-test-is-not-installed"},
+            .expected = error.NotFound,
+        },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(case.expected, runProcessDefault(
+            null,
+            std.testing.allocator,
+            std.testing.io,
+            case.argv,
+            "registry.example\n",
+            1024,
+            15 * std.time.ns_per_s,
+        ));
+    }
 }
 
 test "helper output rejects malformed and identity-token records without diagnostics" {

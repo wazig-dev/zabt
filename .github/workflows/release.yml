@@ -160,13 +160,8 @@ jobs:
 
             ## Highlights
 
-            - **Uploads to GHCR.** `zabt oci push` and `zabt oci copy` can upload with a username and password to registries that accept them only at their token service, such as GHCR. Before, every upload stopped with `authentication failed`. #505
-            - **`zabt oci pull` without `-o`.** The file is named after the repository, such as `visuals-python.wasm` for `ghcr.io/wazig-dev/visuals-python:0.1.1`, and `pull` prints that name. OCI layouts still need `-o`. #506
-            - **Exception references.** `catch_ref` and `catch_all_ref` can target a label of type `(ref exn)`, which Binaryen writes. Before, zabt refused these valid modules. #507
-
-            ## Changed
-
-            - **File names.** Every archive is a `.tzst` file, also for Windows, and neither its name nor the folder in it has the version. For example, `zabt-1.0.0-beta.2-linux-x64.tar.gz` is now `zabt-linux-x64.tzst`. There is no separate source archive, because GitHub adds the source to every release. The `ghr` commands are the same as before.
+            - **Public packages without a login.** `zabt oci pull` and the other `oci` commands work when the Docker configuration names a credential helper that has no login for the registry. Before, they stopped with `authentication failed`. This is common on a Mac, where Docker Desktop sets such a helper. #509
+            - **Clearer login errors.** When a saved login can't be used, the error names the file and the credential helper that it came from, and what to do for a public package. For example, when Docker is gone but its configuration still names its helper: `the credential helper docker-credential-desktop from ~/.docker/config.json was not found; use --no-credential-discovery for public packages`. #509
 
             ## Known issues
 
@@ -181,7 +176,7 @@ jobs:
             ghr install wazig-dev/zabt@v${{ steps.version.outputs.version }}
             ```
 
-            **Full Changelog**: https://github.com/wazig-dev/zabt/compare/v1.0.0-beta.2...v${{ steps.version.outputs.version }}
+            **Full Changelog**: https://github.com/wazig-dev/zabt/compare/v1.0.0-beta.3...v${{ steps.version.outputs.version }}
           files: zabt-*.tzst
           # Review the notes and assets, then publish by hand. Run the
           # macos-arm64 archive on a Mac first: this workflow never runs it.

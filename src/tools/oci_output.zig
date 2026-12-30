@@ -1,5 +1,8 @@
 const std = @import("std");
+const zabt = @import("zabt");
 const runtime_mod = @import("oci_runtime.zig");
+
+const CredentialLookup = zabt.oci.auth.CredentialLookup;
 
 pub const DescriptorV1 = struct {
     mediaType: []const u8,
@@ -181,18 +184,139 @@ pub fn writeDiagnostic(
     const writer = &allocating.writer;
     if (command) |name| {
         writer.print(
-            "error: zabt oci {s}: {s}\n",
+            "error: zabt oci {s}: {s}",
             .{ name, diagnosticText(err) },
         ) catch return error.OutOfMemory;
     } else {
         writer.print(
-            "error: zabt oci: {s}\n",
+            "error: zabt oci: {s}",
             .{diagnosticText(err)},
         ) catch return error.OutOfMemory;
     }
+    writeSavedLogin(runtime, writer, command, err) catch return error.OutOfMemory;
+    writer.writeByte('\n') catch return error.OutOfMemory;
     const bytes = allocating.toOwnedSlice() catch return error.OutOfMemory;
     defer runtime.allocator.free(bytes);
     runtime.writeStderr(bytes) catch return error.StderrWriteFailed;
+}
+
+/// Says which saved login was looked up, and where, when that can explain the
+/// error.
+fn writeSavedLogin(
+    runtime: *const runtime_mod.Runtime,
+    writer: *std.Io.Writer,
+    command: ?[]const u8,
+    err: anyerror,
+) std.Io.Writer.Error!void {
+    if (err != error.AuthenticationFailed and err != error.AuthorizationDenied) return;
+    const is_copy = if (command) |name| std.mem.eql(u8, name, "copy") else false;
+    const source = &runtime.source_lookup;
+    const destination = &runtime.destination_lookup;
+
+    // A failed lookup ends the command, so it is the cause. A login that was
+    // found can only be blamed when there is no second registry.
+    const lookup = if (source.outcome == .failed)
+        source
+    else if (destination.outcome == .failed)
+        destination
+    else if (is_copy)
+        return
+    else if (source.outcome == .found)
+        source
+    else if (destination.outcome == .found)
+        destination
+    else
+        return;
+    const path = lookup.path() orelse return;
+
+    if (lookup.outcome == .failed) {
+        try writer.writeAll(": ");
+        if (lookup.helper()) |helper| {
+            try writer.print("the credential helper {s} from ", .{helper});
+        }
+        try writePath(runtime, writer, path);
+        try writer.print(" {s}", .{lookupFailureText(lookup)});
+    } else {
+        try writer.writeAll(": the login is from ");
+        if (lookup.helper()) |helper| {
+            try writer.print("the credential helper {s} in ", .{helper});
+        }
+        try writePath(runtime, writer, path);
+    }
+
+    // Only a source can be public.
+    if (lookup == source and lookup.discovered) {
+        try writer.print("; use {s} for public packages", .{
+            if (is_copy)
+                "--source-no-credential-discovery"
+            else
+                "--no-credential-discovery",
+        });
+    }
+}
+
+fn lookupFailureText(lookup: *const CredentialLookup) []const u8 {
+    const from_helper = lookup.helper() != null;
+    return switch (lookup.outcome.failed) {
+        error.AuthFileNotFound, error.CredentialHelperNotFound => "was not found",
+        error.AuthFileTooLarge => "is too large",
+        error.InvalidAuthFile => "could not be read or is not valid",
+        error.CredentialNotFound => "has no login for the registry",
+        error.InvalidCredential => "has an invalid login for the registry",
+        error.UnsupportedCredentialType => if (from_helper)
+            "gave a kind of login that is not supported"
+        else
+            "has an entry for the registry that is empty or not supported",
+        error.InvalidCredentialHelperName => "names an invalid credential helper",
+        error.CredentialHelperFailed => "failed",
+        error.CredentialHelperDeadlineExceeded => "took too long",
+        error.CredentialHelperOutputTooLarge,
+        error.InvalidCredentialHelperOutput,
+        => "gave invalid output",
+        else => "could not be used",
+    };
+}
+
+fn writePath(
+    runtime: *const runtime_mod.Runtime,
+    writer: *std.Io.Writer,
+    path: []const u8,
+) std.Io.Writer.Error!void {
+    if (runtime.environment) |environment| {
+        const home = environment.get("HOME") orelse environment.get("USERPROFILE") orelse "";
+        if (home.len > 1 and path.len > home.len and
+            std.mem.startsWith(u8, path, home) and
+            (path[home.len] == '/' or path[home.len] == '\\'))
+        {
+            try writer.writeByte('~');
+            return writePrintable(writer, path[home.len..]);
+        }
+    }
+    return writePrintable(writer, path);
+}
+
+/// Replaces control characters, which could change what a terminal shows.
+fn writePrintable(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var index: usize = 0;
+    while (index < text.len) {
+        const length = std.unicode.utf8ByteSequenceLength(text[index]) catch 0;
+        const end = index + length;
+        const character: ?u21 = if (length == 0 or end > text.len)
+            null
+        else
+            std.unicode.utf8Decode(text[index..end]) catch null;
+        if (character) |value| {
+            if (value >= 0x20 and (value < 0x7f or value > 0x9f)) {
+                try writer.writeAll(text[index..end]);
+            } else {
+                try writer.writeByte('?');
+            }
+            index = end;
+        } else {
+            try writer.writeByte('?');
+            index += 1;
+        }
+    }
 }
 
 pub fn mapExecutionError(err: anyerror) ExecutionError {
