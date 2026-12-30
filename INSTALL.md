@@ -13,7 +13,7 @@ ghr install wazig-dev/zabt
 To install a specific version:
 
 ```sh
-ghr install wazig-dev/zabt@v1.0.0-beta.2
+ghr install wazig-dev/zabt@v1.0.0-beta.3
 ```
 
 `ghr` checks downloads against their GitHub build attestations. To check a downloaded archive yourself:
@@ -21,6 +21,14 @@ ghr install wazig-dev/zabt@v1.0.0-beta.2
 ```sh
 gh attestation verify <archive> --repo wazig-dev/zabt
 ```
+
+Each archive is a tar file compressed with zstd, named after the platform, such as `zabt-windows-x64.tzst`. To extract one without `ghr`:
+
+```sh
+zstd -dc zabt-windows-x64.tzst | tar -xf -
+```
+
+The names have no version, so a link such as <https://github.com/wazig-dev/zabt/releases/latest/download/zabt-linux-x64.tzst> always gets the latest release. Releases up to `v1.0.0-beta.2` have the version in each name, and use `.tar.gz`.
 
 ## Upgrading from wabt
 

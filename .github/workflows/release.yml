@@ -94,7 +94,7 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          PKGNAME="zabt-${{ steps.version.outputs.version }}-${{ matrix.name }}"
+          PKGNAME="zabt-${{ matrix.name }}"
           mkdir -p "$PKGNAME/bin"
           case "${{ matrix.target }}" in
             wasm32-wasi) EXT=".wasm" ;;
@@ -106,55 +106,52 @@ jobs:
           cp LICENSE README.md SOURCE_PROVENANCE.md THIRD_PARTY_NOTICES.md "$PKGNAME/"
           cp LICENSES/miz-MIT.txt "$PKGNAME/LICENSES/"
           cp -R docs "$PKGNAME/"
-          tar czf "$PKGNAME.tar.gz" "$PKGNAME"
-          test "$(tar tzf "$PKGNAME.tar.gz" | grep -Ec '/bin/[^/]+$')" -eq 1
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/LICENSE"
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/README.md"
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/SOURCE_PROVENANCE.md"
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/THIRD_PARTY_NOTICES.md"
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/LICENSES/miz-MIT.txt"
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/docs/oci.md"
-          tar tzf "$PKGNAME.tar.gz" | grep -Fx "$PKGNAME/docs/oci-authentication.md"
+          # Same owner, times and modes on every host: 0755 for folders and
+          # executables, 0644 for other files.
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            --mode=u=rwX,go=rX -cf - "$PKGNAME" |
+            zstd -19 --zstd=wlog=23 -T0 -o "$PKGNAME.tzst"
+          # ghr can't read an archive with a window of more than 8 MiB.
+          zstd -dc -M8MB "$PKGNAME.tzst" | tar -tf - > contents.txt
+          test "$(grep -Ec '/bin/[^/]+$' contents.txt)" -eq 1
+          for file in LICENSE README.md SOURCE_PROVENANCE.md \
+            THIRD_PARTY_NOTICES.md LICENSES/miz-MIT.txt docs/oci.md \
+            docs/oci-authentication.md; do
+            grep -Fx "$PKGNAME/$file" contents.txt
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.name }}
-          path: |
-            zabt-*.tar.gz
+          path: zabt-*.tzst
 
   source:
-    name: Source tarball
+    name: Source archive
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           submodules: true
 
-      - name: Get version
-        id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
       - name: Package source
+        shell: bash
         run: |
-          PKGNAME="zabt-${{ steps.version.outputs.version }}"
-          git archive --format=tar --prefix="$PKGNAME/" HEAD | xz > "$PKGNAME.tar.xz"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/LICENSE"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/README.md"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/SOURCE_PROVENANCE.md"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/THIRD_PARTY_NOTICES.md"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/LICENSES/miz-MIT.txt"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/docs/oci.md"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/docs/oci-authentication.md"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/src/tools/zabt.zig"
-          tar tJf "$PKGNAME.tar.xz" | grep -Fx "$PKGNAME/src/tools/oci.zig"
+          PKGNAME="zabt-source"
+          git -c tar.umask=0022 archive --format=tar --prefix="$PKGNAME/" HEAD |
+            zstd -19 --zstd=wlog=23 -T0 -o "$PKGNAME.tzst"
+          zstd -dc -M8MB "$PKGNAME.tzst" | tar -tf - > contents.txt
+          for file in LICENSE README.md SOURCE_PROVENANCE.md \
+            THIRD_PARTY_NOTICES.md LICENSES/miz-MIT.txt docs/oci.md \
+            docs/oci-authentication.md src/tools/zabt.zig src/tools/oci.zig; do
+            grep -Fx "$PKGNAME/$file" contents.txt
+          done
 
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: source
-          path: |
-            zabt-*.tar.xz
+          path: zabt-*.tzst
 
   release:
     name: Create Release
@@ -174,9 +171,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
-          subject-path: |
-            zabt-*.tar.gz
-            zabt-*.tar.xz
+          subject-path: zabt-*.tzst
 
       - name: Create release
         uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
@@ -187,14 +182,18 @@ jobs:
 
             ## Highlights
 
-            - **Async exports.** `zabt component new` accepts the names that wit-component uses for async exports, so modules built with wit-bindgen work. The name of the core export decides how the function is lifted: a plain name is synchronous, `[async-lift-stackful]` is `async`, and `[async-lift]` is `async` with a callback. Only `[async-lift-stackful]` needs Wasmtime's `component-model-async-stackful` option.
-            - **Async imports.** `[task-return]` and `[task-cancel]` are accepted from `[export]<interface>` and `[export]$root`, and `[waitable-set-wait]` and `[waitable-set-poll]` from `$root`.
-            - **Many parameters.** Exported functions whose parameters don't fit in 16 core values are lifted with `realloc`. Before, the component was invalid.
+            - **Uploads to GHCR.** `zabt oci push` and `zabt oci copy` can upload with a username and password to registries that accept them only at their token service, such as GHCR. Before, every upload stopped with `authentication failed`. #505
+            - **`zabt oci pull` without `-o`.** The file is named after the repository, such as `visuals-python.wasm` for `ghcr.io/wazig-dev/visuals-python:0.1.1`, and `pull` prints that name. OCI layouts still need `-o`. #506
+            - **Exception references.** `catch_ref` and `catch_all_ref` can target a label of type `(ref exn)`, which Binaryen writes. Before, zabt refused these valid modules. #507
 
             ## Changed
 
-            - `zabt component new` reports an error if the core module doesn't export a function that the world exports, or if the signature of an export or of a `task.return` import is wrong. Before, it wrote an invalid component.
-            - A plain export of an async function can still return through `task.return`, as in beta.1. If the function has no result, this now needs the `[task-return]<export>` import. Without it, the function is lifted synchronously.
+            - **File names.** Every archive is a `.tzst` file, also for Windows, and neither its name nor the folder in it has the version. For example, `zabt-1.0.0-beta.2-linux-x64.tar.gz` is now `zabt-linux-x64.tzst`, and the source is `zabt-source.tzst`. The `ghr` commands are the same as before.
+
+            ## Known issues
+
+            - Records, variants, enums and flags that are defined in an exported interface can give an invalid component. This isn't new, and also affects synchronous functions.
+            - Imports that wit-bindgen names `[async-lower]...`, and its stream and future intrinsics, aren't supported yet.
 
             ## Install
 
@@ -204,10 +203,8 @@ jobs:
             ghr install wazig-dev/zabt@v${{ steps.version.outputs.version }}
             ```
 
-            **Full Changelog**: https://github.com/wazig-dev/zabt/compare/v1.0.0-beta.1...v${{ steps.version.outputs.version }}
-          files: |
-            zabt-*.tar.gz
-            zabt-*.tar.xz
+            **Full Changelog**: https://github.com/wazig-dev/zabt/compare/v1.0.0-beta.2...v${{ steps.version.outputs.version }}
+          files: zabt-*.tzst
           # Review the notes and assets, then publish by hand. Run the
           # macos-arm64 archive on a Mac first: this workflow never runs it.
           draft: true
