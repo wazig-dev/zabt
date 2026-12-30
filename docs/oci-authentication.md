@@ -135,6 +135,9 @@ mounted only after destination re-verification. A valid 202 result supplies a
 bounded upload session and falls through to the same verified spool upload.
 An ambiguous mount is probed safely; an exact destination blob may count as
 mounted, otherwise ordinary upload fallback begins without replaying the mount.
+The fallback also begins when a registry with a token service refuses the mount
+a token, or refuses that token, because the destination login may not be
+allowed to read the source repository.
 
 Missing opaque bytes are streamed from the source into an exclusive private
 spool file through fixed buffers, synced, and independently rehashed/recounted
@@ -154,8 +157,14 @@ strips destination authorization and caller-marked secret headers. Source
 credentials are never available to the destination client.
 
 POST, PATCH, and PUT operations are not redirected, retried, or replayed by
-the HTTP policy, including after an authentication challenge. After an
-ambiguous body write or finalize, the destination probes the expected blob.
+the HTTP policy, including after an authentication challenge. So they have to
+send the right authorization the first time: once the registry has answered a
+GET or HEAD with a Bearer challenge, each of them sends a token for
+`repository:<name>:pull,push` instead of Basic credentials. A mount also asks
+for `pull` of the source repository. If the caller supplied a bearer token,
+these requests send that one.
+
+After an ambiguous body write or finalize, the destination probes the expected blob.
 Only exact size/SHA-256 verification completes the descriptor. If the blob is
 still absent and the shared attempt/deadline budget remains, the uncertain
 session is abandoned, a fresh initiation is performed, and the verified spool
@@ -300,7 +309,9 @@ Duplicate singleton parameters are rejected. Repeated Bearer scopes are
 deduplicated and sorted.
 
 Bearer is preferred when offered. A malformed, realm-less, or inconsistent
-Bearer challenge fails instead of silently downgrading to Basic.
+Bearer challenge fails instead of silently downgrading to Basic. The scopes of
+a challenge are used only to repeat the request that it answered, because
+uploads need more than the `pull` that a GET or HEAD is challenged for.
 
 Token acquisition and time are injected. The module performs no HTTP. Cache
 keys include the registry origin, authentication context, credential
