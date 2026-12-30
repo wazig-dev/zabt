@@ -266,7 +266,8 @@ in-flight cancellation must supply a capable backend.
 Diagnostics are intentionally bounded and do not include credentials, bearer
 tokens, helper output, response bodies, or signed URL queries. When a saved
 login was looked up, `authentication failed` and `authorization denied` name the
-file and the credential helper that it came from.
+file and the credential helper that it came from. `copy` names them only when
+the lookup itself failed, because either registry can have refused a login.
 
 | Diagnostic | Typical action |
 | --- | --- |

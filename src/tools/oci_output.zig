@@ -211,17 +211,25 @@ fn writeSavedLogin(
     if (err != error.AuthenticationFailed and err != error.AuthorizationDenied) return;
     const is_copy = if (command) |name| std.mem.eql(u8, name, "copy") else false;
     const source = &runtime.source_lookup;
-    const endpoints = [_]struct { lookup: *const CredentialLookup, name: []const u8 }{
-        .{ .lookup = source, .name = if (is_copy) "source " else "" },
-        .{ .lookup = &runtime.destination_lookup, .name = if (is_copy) "destination " else "" },
-    };
+    const destination = &runtime.destination_lookup;
 
-    // A failed lookup ends the command, so it is the cause.
-    const failed = for (endpoints) |endpoint| {
-        if (endpoint.lookup.outcome == .failed) break endpoint.lookup;
-    } else null;
-    if (failed) |lookup| {
-        const path = lookup.path() orelse return;
+    // A failed lookup ends the command, so it is the cause. A login that was
+    // found can only be blamed when there is no second registry.
+    const lookup = if (source.outcome == .failed)
+        source
+    else if (destination.outcome == .failed)
+        destination
+    else if (is_copy)
+        return
+    else if (source.outcome == .found)
+        source
+    else if (destination.outcome == .found)
+        destination
+    else
+        return;
+    const path = lookup.path() orelse return;
+
+    if (lookup.outcome == .failed) {
         try writer.writeAll(": ");
         if (lookup.helper()) |helper| {
             try writer.print("the credential helper {s} from ", .{helper});
@@ -229,25 +237,15 @@ fn writeSavedLogin(
         try writePath(runtime, writer, path);
         try writer.print(" {s}", .{lookupFailureText(lookup)});
     } else {
-        var separator: []const u8 = ": ";
-        for (endpoints) |endpoint| {
-            if (endpoint.lookup.outcome != .found) continue;
-            const path = endpoint.lookup.path() orelse continue;
-            try writer.print("{s}the {s}login is from ", .{ separator, endpoint.name });
-            separator = ", ";
-            if (endpoint.lookup.helper()) |helper| {
-                try writer.print("the credential helper {s} in ", .{helper});
-            }
-            try writePath(runtime, writer, path);
+        try writer.writeAll(": the login is from ");
+        if (lookup.helper()) |helper| {
+            try writer.print("the credential helper {s} in ", .{helper});
         }
+        try writePath(runtime, writer, path);
     }
 
     // Only a source can be public.
-    const source_is_cause = if (failed) |lookup|
-        lookup == source
-    else
-        source.outcome == .found and source.path() != null;
-    if (source_is_cause and source.discovered) {
+    if (lookup == source and lookup.discovered) {
         try writer.print("; use {s} for public packages", .{
             if (is_copy)
                 "--source-no-credential-discovery"

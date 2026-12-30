@@ -1272,30 +1272,48 @@ test "authentication failures name the saved login and never show it" {
     }
 }
 
-test "a refused saved login is named for each endpoint that used one" {
+test "a refused saved login is named only when it must be the cause" {
     var counters: runtime_mod.Counters = .{};
     var capture: Capture = undefined;
-    capture.reset();
     var runtime = runtime_mod.Runtime.initForTest(
         std.testing.allocator,
         std.testing.io,
         &counters,
     );
     capture.attach(&runtime);
+
+    capture.reset();
     runtime.source_lookup = foundLookup("/docker/config.json", "docker-credential-test");
     runtime.source_lookup.discovered = true;
-    runtime.destination_lookup = foundLookup("/push.json", "");
-    try output.writeDiagnostic(&runtime, "copy", error.AuthorizationDenied);
+    try output.writeDiagnostic(&runtime, "pull", error.AuthorizationDenied);
     try std.testing.expectEqualStrings(
-        "error: zabt oci copy: authorization denied: the source login is from " ++
-            "the credential helper docker-credential-test in /docker/config.json, " ++
-            "the destination login is from /push.json; " ++
+        "error: zabt oci pull: authorization denied: the login is from " ++
+            "the credential helper docker-credential-test in /docker/config.json; " ++
+            "use --no-credential-discovery for public packages\n",
+        capture.stderr(),
+    );
+
+    // Either registry of a copy can have refused it.
+    capture.reset();
+    try output.writeDiagnostic(&runtime, "copy", error.AuthenticationFailed);
+    try std.testing.expectEqualStrings(
+        "error: zabt oci copy: authentication failed\n",
+        capture.stderr(),
+    );
+
+    capture.reset();
+    runtime.source_lookup.outcome = .{ .failed = error.CredentialHelperNotFound };
+    try output.writeDiagnostic(&runtime, "copy", error.AuthenticationFailed);
+    try std.testing.expectEqualStrings(
+        "error: zabt oci copy: authentication failed: the credential helper " ++
+            "docker-credential-test from /docker/config.json was not found; " ++
             "use --source-no-credential-discovery for public packages\n",
         capture.stderr(),
     );
 
     capture.reset();
     runtime.source_lookup = .{};
+    runtime.destination_lookup = foundLookup("/push.json", "");
     try output.writeDiagnostic(&runtime, "push", error.AuthenticationFailed);
     try std.testing.expectEqualStrings(
         "error: zabt oci push: authentication failed: the login is from /push.json\n",
