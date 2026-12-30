@@ -1013,6 +1013,10 @@ pub fn build(b: *std.Build) void {
 
         const run = b.addSystemCommand(&.{ "wasmtime", "run", "--dir" });
         _ = run.addOutputDirectoryArg("files");
+        for (1..41) |i| {
+            run.addArg("--dir");
+            run.addDecoratedDirectoryArg("", b.path("tests/adapter"), b.fmt("::/{d}", .{i}));
+        }
         if (shape == .reactor) run.addArgs(&.{ "--invoke", "test()" });
         run.addFileArg(component);
         if (shape == .command) for (0..150) |_| run.addArg(&@as([1000]u8, @splat('x')));

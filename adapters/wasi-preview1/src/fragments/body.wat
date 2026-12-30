@@ -34,6 +34,10 @@
   (import "wasi:cli/stderr@0.2.6" "get-stderr"
     (func $get_stderr (type $get_stream_sig)))
 
+  ;; The same for stdin. Only `$poll_oneoff` uses it.
+  (import "wasi:cli/stdin@0.2.6" "get-stdin"
+    (func $get_stdin (type $get_stream_sig)))
+
   ;; `wasi:cli/terminal-{stdin,stdout,stderr}.get-terminal-<n>() ->
   ;; option<own<terminal-{input,output}>>` backing the preview1
   ;; `fd_fdstat_get` stdio terminal probe (wazig-dev/zabt#179). The
@@ -112,6 +116,24 @@
   (import "wasi:clocks/monotonic-clock@0.2.6" "resolution"
     (func $monotonic_resolution (type $monotonic_clock_sig)))
 
+  ;; What `$poll_oneoff` waits for: pollables from clocks and streams,
+  ;; `wasi:io/poll.poll(list<borrow<pollable>>) -> list<u32>`, and the
+  ;; drop of the pollables. `zabt component new` removes these imports, and
+  ;; with them the interface `wasi:io/poll`, if the embed does not use
+  ;; `poll_oneoff`.
+  (import "wasi:clocks/monotonic-clock@0.2.6" "subscribe-instant"
+    (func $subscribe_instant (type $subscribe_clock_sig)))
+  (import "wasi:clocks/monotonic-clock@0.2.6" "subscribe-duration"
+    (func $subscribe_duration (type $subscribe_clock_sig)))
+  (import "wasi:io/streams@0.2.6" "[method]input-stream.subscribe"
+    (func $input_stream_subscribe (type $subscribe_stream_sig)))
+  (import "wasi:io/streams@0.2.6" "[method]output-stream.subscribe"
+    (func $output_stream_subscribe (type $subscribe_stream_sig)))
+  (import "wasi:io/poll@0.2.6" "poll"
+    (func $poll (type $poll_sig)))
+  (import "wasi:io/poll@0.2.6" "[resource-drop]pollable"
+    (func $pollable_drop (type $i32_void)))
+
   ;; `wasi:cli/environment.get-arguments() -> list<string>` and
   ;;   `get-environment() -> list<tuple<string,string>>` backing the
   ;;   preview1 `args_*` / `environ_*` quartet. Both return a list
@@ -129,10 +151,10 @@
 
   ;; `wasi:filesystem/preopens.get-directories() ->
   ;; list<tuple<descriptor, string>>` backing the preview1
-  ;; `fd_prestat_get` / `fd_prestat_dir_name` imports. Lifted on
-  ;; each preview1 call via mode 2 (count) of the import-alloc
-  ;; state machine — the canon list backing + each name lands in
-  ;; the bump arena and gets reset after the call.
+  ;; `fd_prestat_get` / `fd_prestat_dir_name` imports, and the fds of
+  ;; the preopens. `$ensure_preopens` lifts it once via mode 2 (count)
+  ;; of the import-alloc state machine — the canon list backing + each
+  ;; name lands in the bump arena, and stays there.
   (import "wasi:filesystem/preopens@0.2.6" "get-directories"
     (func $get_directories (type $get_directories_sig)))
 
@@ -386,14 +408,15 @@
 
   ;; ── adapter state ────────────────────────────────────────────
   ;;
-  ;; Lazy handle cache for stdout / stderr. Initialised to -1
+  ;; Lazy handle cache for the standard streams. Initialised to -1
   ;; (sentinel for "uncached"); populated on first access via
-  ;; `wasi:cli/{stdout,stderr}.get-{stdout,stderr}`. wasi-preview1
+  ;; `wasi:cli/{stdin,stdout,stderr}.get-…`. wasi-preview1
   ;; is single-threaded (no atomics, no shared memory) so a plain
   ;; mut i32 is safe. We never drop these handles — preview1
   ;; doesn't surface `fd_close` for fd 1 / 2 — so the
   ;; `[resource-drop]output-stream` import is declared for the
   ;; splicer's GC anchor but never invoked from here.
+  (global $stdin_handle  (mut i32) (i32.const -1))
   (global $stdout_handle (mut i32) (i32.const -1))
   (global $stderr_handle (mut i32) (i32.const -1))
 
@@ -431,20 +454,23 @@
   ;;               so it must stay clear of persistent state.
   ;;   464..512    3 slots like those below for fds 0, 1 and 2, used
   ;;               after `fd_renumber` has put a file there.
-  ;;   512..2560   `$descriptor_table` — 128 × 16-byte slots for
-  ;;               user-opened fds. Each slot is:
+  ;;   512..2560   `$descriptor_table` — the first 128 of its 16-byte
+  ;;               slots for user-opened fds. Each slot is:
   ;;                 offset 0  i32 descriptor handle (-1 = free)
-  ;;                 offset 4  i32 `FDFLAGS_APPEND`, or 0
+  ;;                 offset 4  u8  `FDFLAGS_APPEND`, or 0
+  ;;                 offset 5  u8  opened for reading (1), writing (2)
   ;;                 offset 8  u64 file position (advanced by
   ;;                           `fd_read` / set by `fd_seek`)
   ;;               Mapped to preview1 fd = `3 + n_preopens + slot`.
-  ;;   2560..2688  Preopen cache (`$ensure_preopens`): u32 count at
-  ;;               2560, then up to 31 descriptor handles.
-  ;;   2688..65536  Bump arena for `$arena_alloc` (used by mode 2 /
+  ;;               If these are not enough, 4096 more slots are in a
+  ;;               page of their own.
+  ;;   2560..65536  Bump arena for `$arena_alloc` (used by mode 2 /
   ;;               mode 3 of `$cabi_import_realloc`). Cursor resets
   ;;               to 0 at the end of every preview1 body that
   ;;               touches the import-alloc state machine. If this is
   ;;               not enough, the arena moves to a new allocation.
+  ;;               The list of preopens stays at its start
+  ;;               (`$ensure_preopens`), and the arena begins after it.
   ;;
   ;; The area is allocated lazily on first preview2 call via the
   ;; embed's `cabi_realloc`; we never free it (the embed instance
@@ -515,13 +541,18 @@
 
   ;; ── descriptor table state ───────────────────────────────────
   ;;
-  ;; `$descriptor_table` lives at `$ret_area + 512 .. $ret_area + 2560`
+  ;; `$descriptor_table` starts at `$ret_area + 512 .. $ret_area + 2560`
   ;; — 128 × 16-byte slots indexed by `slot = fd - 3 - n_preopens`
-  ;; for user-opened fds. Each slot:
+  ;; for user-opened fds. Slots 128..4224 are in one more page, which
+  ;; `$ensure_slot` allocates when one of them is needed.
+  ;; Slots never move. Each slot:
   ;;
   ;;   offset 0  i32  descriptor handle (or `-1` = free)
-  ;;   offset 4  i32  `FDFLAGS_APPEND` (1), or 0; preview2 has no such
+  ;;   offset 4  u8   `FDFLAGS_APPEND` (1), or 0; preview2 has no such
   ;;                  flag, so this is purely adapter-side state
+  ;;   offset 5  u8   whether the file was opened for reading (1) and
+  ;;                  writing (2). For a wrong use, the host only
+  ;;                  returns a stream error, which is EIO here
   ;;   offset 8  u64  file position (advanced by `fd_read`,
   ;;                  written by `fd_seek`; preview2 has no
   ;;                  `seek` method on descriptor, so the position
@@ -541,9 +572,17 @@
   ;; `$path_open` sets them right after allocation.
   (global $descriptor_table_inited (mut i32) (i32.const 0))
 
-  ;; Set once `$ensure_preopens` has lifted and cached the preopen
-  ;; handles at `$ret_area + 2560`.
-  (global $preopens_cached (mut i32) (i32.const 0))
+  ;; The page with slots 128..4224, or 0.
+  (global $more_fd_slots (mut i32) (i32.const 0))
+
+  ;; The list of preopens and its length, or -1 before
+  ;; `$ensure_preopens` has lifted it. Entry `i` is at
+  ;; `$preopens + i * 12`:
+  ;;   offset 0  i32  descriptor handle
+  ;;   offset 4  i32  address of the name
+  ;;   offset 8  i32  length of the name
+  (global $preopens   (mut i32) (i32.const 0))
+  (global $n_preopens (mut i32) (i32.const -1))
 
   ;; ── preview1 errno constants ─────────────────────────────────
   ;; Mirrors wasi-libc `<wasi/api.h>`:
@@ -605,42 +644,396 @@
   ;; preview1 `poll_oneoff(in_ptr, out_ptr, nsubscriptions,
   ;;                        nevents_ptr) -> errno`.
   ;;
-  ;; **MVP ENOSYS=52 stub** (wazig-dev/zabt#208). wasi-libc and
-  ;; Zig's stdlib pull `poll_oneoff` into standard startup imports
-  ;; (Zig declares it for `std.Io.Threaded` sleeps / I/O readiness),
-  ;; so embeds that don't actively call it would otherwise be
-  ;; blocked at `zabt component new` time with
-  ;; `MissingRequiredExport` from `gc.run`'s required-export
-  ;; seeding. A real lift would:
+  ;; `$subscribe` makes one pollable for each 48-byte `subscription`, so
+  ;; the indices that `wasi:io/poll.poll` returns are those of the
+  ;; subscriptions. `$write_event` writes a 32-byte `event` for each of
+  ;; these, in the order of the subscriptions.
   ;;
-  ;;   * Iterate `*in_ptr` reading 48-byte `subscription` records
-  ;;     (userdata: u64; u.tag: u8 + 7 pad; u.payload: 40 bytes —
-  ;;     clock: clockid u32, timeout u64, precision u64, flags
-  ;;     u16; fd_read/fd_write: fd u32).
-  ;;   * Translate CLOCK entries to pollables via
-  ;;     `wasi:clocks/monotonic-clock.subscribe-{duration,instant}`
-  ;;     (clockid ∈ {MONOTONIC=1, REALTIME=0}; abs flag selects
-  ;;     `subscribe-instant`; otherwise relative `subscribe-duration`).
-  ;;   * Translate FD entries to pollables via
-  ;;     `wasi:io/streams.subscribe` on the descriptor's
-  ;;     input-stream / output-stream.
-  ;;   * `wasi:io/poll.poll([pollables])` to block on the union.
-  ;;   * Write back one 32-byte `event` per ready index into
-  ;;     `*out_ptr`, set `*nevents_ptr` to the count.
-  ;;
-  ;; Returning ENOSYS lets the program decide — wasi-libc / Zig
-  ;; std typically surface it as `EAGAIN`/`EINTR` callers or as a
-  ;; sleep-call failure. Defensively writes 0 to `*nevents_ptr`
-  ;; so callers reading it after an error see a defined value.
+  ;; As in Wasmtime's preview1, a subscription that is not possible is an
+  ;; error of the whole call, and so is a call without subscriptions.
   (func $poll_oneoff (type $poll_oneoff_sig)
-    ;; *nevents_ptr = 0
-    local.get 3
+    (local $ra i32) (local $pollables i32) (local $count i32)
+    (local $i i32) (local $nevents i32) (local $err i32)
+    (local $pollable i32)
+    local.get 2                          ;; nsubscriptions
+    i32.eqz
+    if
+      local.get 3                        ;; nevents_ptr
+      i32.const 0
+      i32.store
+      i32.const 28                       ;; EINVAL
+      return
+    end
+    call $ensure_ret_area
+    local.set $ra
+    ;; On first use this needs the arena, so it has to be done before.
+    call $ensure_preopens
+    drop
+    ;; Space for all pollables, and then for as many indices.
+    i32.const 0  global.set $arena_cur
+    i32.const 4
+    local.get 2
+    i32.const 3
+    i32.shl
+    call $arena_alloc
+    local.set $pollables
+    block $failed
+      loop $next
+        local.get 0                      ;; in_ptr
+        local.get $count
+        i32.const 48
+        i32.mul
+        i32.add
+        local.get $pollables
+        local.get $count
+        i32.const 2
+        i32.shl
+        i32.add
+        call $subscribe
+        local.tee $err
+        br_if $failed
+        local.get $count
+        i32.const 1
+        i32.add
+        local.tee $count
+        local.get 2
+        i32.lt_u
+        br_if $next
+      end
+      ;; The host allocates the list of indices in the second half.
+      global.get $arena_cur
+      local.get 2
+      i32.const 2
+      i32.shl
+      i32.sub
+      global.set $arena_cur
+      i32.const 2  global.set $import_alloc_mode
+      local.get $pollables
+      local.get 2
+      local.get $ra
+      call $poll
+      i32.const 0  global.set $import_alloc_mode
+      ;; Mark the ready ones in the highest bit of the handle, because
+      ;; the host can return them in any order.
+      loop $next_ready
+        local.get $i
+        local.get $ra
+        i32.load offset=4
+        i32.lt_u
+        if
+          local.get $pollables
+          local.get $ra
+          i32.load offset=0
+          local.get $i
+          i32.const 2
+          i32.shl
+          i32.add
+          i32.load
+          i32.const 2
+          i32.shl
+          i32.add
+          local.tee $pollable
+          local.get $pollable
+          i32.load
+          i32.const 0x80000000
+          i32.or
+          i32.store
+          local.get $i
+          i32.const 1
+          i32.add
+          local.set $i
+          br $next_ready
+        end
+      end
+    end
+    ;; Drop all pollables, and write the events. After an error, none is
+    ;; marked as ready.
     i32.const 0
+    local.set $i
+    loop $next_pollable
+      local.get $i
+      local.get $count
+      i32.lt_u
+      if
+        local.get $pollables
+        local.get $i
+        i32.const 2
+        i32.shl
+        i32.add
+        i32.load
+        local.tee $pollable
+        i32.const 0x7fffffff
+        i32.and
+        call $pollable_drop
+        local.get $pollable
+        i32.const 0
+        i32.lt_s
+        if
+          local.get 0
+          local.get $i
+          i32.const 48
+          i32.mul
+          i32.add
+          local.get 1                    ;; out_ptr
+          local.get $nevents
+          i32.const 5
+          i32.shl
+          i32.add
+          call $write_event
+          local.get $nevents
+          i32.const 1
+          i32.add
+          local.set $nevents
+        end
+        local.get $i
+        i32.const 1
+        i32.add
+        local.set $i
+        br $next_pollable
+      end
+    end
+    local.get 3
+    local.get $nevents
     i32.store
-    ;; ENOSYS=52
-    i32.const 52)
+    i32.const 0  global.set $arena_cur
+    local.get $err)
+
+  ;; Helper: make the pollable for the `subscription` at `sub`, and write
+  ;; its handle at `*out_ptr`. Returns 0 on success, or else the errno.
+  ;;
+  ;; preview1 `subscription` layout (48 bytes, align 8):
+  ;;   offset 0:  u64 userdata
+  ;;   offset 8:  u8  type: clock (0), fd_read (1), fd_write (2)
+  ;;   offset 16: u32 clock id, or fd
+  ;;   offset 24: u64 timeout of a clock
+  ;;   offset 40: u16 flags of a clock: 1 = the timeout is absolute
+  (func $subscribe (param $sub i32) (param $out_ptr i32) (result i32)
+    (local $ra i32) (local $tag i32) (local $id i32)
+    (local $slot_addr i32) (local $err i32) (local $timeout i64)
+    call $ensure_ret_area
+    local.set $ra
+    local.get $sub
+    i32.load offset=16
+    local.set $id
+    local.get $sub
+    i32.load8_u offset=8
+    local.tee $tag
+    i32.eqz
+    if
+      local.get $id
+      i32.const 1
+      i32.gt_u
+      if
+        i32.const 28                     ;; EINVAL — CPU time
+        return
+      end
+      local.get $sub
+      i64.load offset=24
+      local.set $timeout
+      local.get $sub
+      i32.load8_u offset=40
+      i32.const 1
+      i32.and
+      if
+        local.get $id
+        if
+          local.get $out_ptr
+          local.get $timeout
+          call $subscribe_instant
+          i32.store
+          i32.const 0
+          return
+        end
+        ;; Pollables are only for the monotonic clock, so wait as long
+        ;; as it is until then: timeout = max(timeout - now, 0).
+        i32.const 0                      ;; REALTIME
+        i64.const 0                      ;; precision
+        local.get $ra  i32.const 16  i32.add
+        call $clock_time_get
+        local.tee $err
+        if  local.get $err  return  end
+        i64.const 0
+        local.get $timeout
+        local.get $ra
+        i64.load offset=16
+        i64.sub
+        local.get $timeout
+        local.get $ra
+        i64.load offset=16
+        i64.lt_u
+        select
+        local.set $timeout
+      end
+    else
+      local.get $tag
+      i32.const 2
+      i32.gt_u
+      if
+        i32.const 28                     ;; EINVAL
+        return
+      end
+      local.get $id
+      call $is_std_stream
+      if
+        ;; Reading is only possible from stdin, writing only to the others.
+        local.get $tag
+        i32.const 1
+        i32.eq
+        local.get $id
+        i32.eqz
+        i32.ne
+        if
+          i32.const 8                    ;; EBADF
+          return
+        end
+        local.get $out_ptr
+        local.get $id
+        i32.eqz
+        if (result i32)
+          call $get_stdin_cached
+          call $input_stream_subscribe
+        else
+          local.get $id
+          i32.const 1
+          i32.eq
+          if (result i32)
+            call $get_stdout_cached
+          else
+            call $get_stderr_cached
+          end
+          call $output_stream_subscribe
+        end
+        i32.store
+        i32.const 0
+        return
+      end
+      local.get $id
+      call $open_slot_addr
+      local.tee $slot_addr
+      i32.eqz
+      if
+        i32.const 8                      ;; EBADF
+        return
+      end
+      ;; Only files, not directories. 2-byte ret-area as in
+      ;; `$fd_fdstat_get`.
+      local.get $slot_addr
+      i32.load offset=0
+      local.get $ra
+      call $descriptor_get_type
+      local.get $ra
+      call $descriptor_error_only_result
+      local.tee $err
+      if  local.get $err  return  end
+      local.get $ra
+      i32.load8_u offset=1
+      i32.const 3                        ;; directory
+      i32.eq
+      if
+        i32.const 8                      ;; EBADF
+        return
+      end
+      ;; Files are always ready, as a timeout of 0 is.
+    end
+    local.get $out_ptr
+    local.get $timeout
+    call $subscribe_duration
+    i32.store
+    i32.const 0)
+
+  ;; Helper: write the `event` for the `subscription` at `sub`, which is
+  ;; ready.
+  ;;
+  ;; preview1 `event` layout (32 bytes, align 8):
+  ;;   offset 0:  u64 userdata
+  ;;   offset 8:  u16 errno
+  ;;   offset 10: u8  type, as in the subscription
+  ;;   offset 16: u64 how many bytes can be read or written. As in
+  ;;              Wasmtime's preview1, this is 1 if it is not known
+  ;;   offset 24: u16 flags: 1 = hangup, for the end of a file
+  (func $write_event (param $sub i32) (param $event i32)
+    (local $ra i32) (local $tag i32) (local $slot_addr i32)
+    (local $nbytes i64) (local $flags i64) (local $position i64)
+    local.get $sub
+    i32.load8_u offset=8
+    local.tee $tag
+    i32.const 0
+    i32.ne
+    i64.extend_i32_u
+    local.set $nbytes
+    local.get $tag
+    i32.const 1
+    i32.eq
+    if
+      local.get $sub
+      i32.load offset=16
+      call $open_slot_addr
+      local.tee $slot_addr
+      if
+        ;; Reading from a file: what is left after the position
+        ;; (`descriptor.stat` result area at $ra+128, record at +8, size
+        ;; at record+16).
+        call $ensure_ret_area
+        local.set $ra
+        local.get $slot_addr
+        i32.load offset=0
+        local.get $ra  i32.const 128  i32.add
+        call $descriptor_stat
+        local.get $ra
+        i32.load8_u offset=128
+        i32.eqz
+        if
+          i64.const 0
+          local.get $ra
+          i64.load offset=152
+          local.get $slot_addr
+          i64.load offset=8
+          local.tee $position
+          i64.sub
+          local.get $ra
+          i64.load offset=152
+          local.get $position
+          i64.lt_u
+          select
+          local.tee $nbytes
+          i64.eqz
+          i64.extend_i32_u
+          local.set $flags
+        end
+      end
+    end
+    local.get $event
+    local.get $sub
+    i64.load
+    i64.store offset=0
+    local.get $event
+    local.get $tag
+    i32.const 16
+    i32.shl
+    i64.extend_i32_u
+    i64.store offset=8                   ;; errno 0, type, padding
+    local.get $event
+    local.get $nbytes
+    i64.store offset=16
+    local.get $event
+    local.get $flags
+    i64.store offset=24)
 
   ;; ── fd_* (mostly ENOSYS stubs until subsequent commits) ──────
+
+  ;; Helper: return cached stdin handle, populating it on first
+  ;; call via `wasi:cli/stdin.get-stdin`.
+  (func $get_stdin_cached (result i32)
+    global.get $stdin_handle
+    i32.const -1
+    i32.ne
+    if (result i32)
+      global.get $stdin_handle
+    else
+      call $get_stdin
+      global.set $stdin_handle
+      global.get $stdin_handle
+    end)
 
   ;; Helper: return cached stdout handle, populating it on first
   ;; call via `wasi:cli/stdout.get-stdout`.
@@ -787,14 +1180,25 @@
     global.get $ret_area
     i32.eqz
     if
-      i32.const 0     ;; old_ptr
-      i32.const 0     ;; old_size
-      i32.const 65536 ;; align (page)
-      i32.const 65536 ;; new_size (one page)
-      call $main_cabi_realloc
+      i32.const 65536
+      call $alloc_pages
       global.set $ret_area
     end
     global.get $ret_area)
+
+  ;; Helper: allocate `size` bytes, rounded up to whole pages, via the
+  ;; embed's `cabi_realloc`. An embed without it can only get one page
+  ;; at a time, see the `$ret_area` doc.
+  (func $alloc_pages (param $size i32) (result i32)
+    i32.const 0     ;; old_ptr
+    i32.const 0     ;; old_size
+    i32.const 65536 ;; align (page)
+    local.get $size
+    i32.const 65535
+    i32.add
+    i32.const -65536
+    i32.and
+    call $main_cabi_realloc)
 
   ;; Helper: bump-allocate `size` bytes from the arena, aligned up to
   ;; `align` (which must be a power of two, and at most 128). Used by
@@ -802,12 +1206,12 @@
   ;; the list-backing allocation (and, in mode 2, the string
   ;; allocations too) without touching the embed's heap.
   ;;
-  ;; The arena starts at `$ret_area + 2688`.
-  ;; Offset 2688 = 512 (short-lived ret-slots) + 2048
-  ;; (`$descriptor_table`, 128 × 16-byte slots) + 128 (preopen
-  ;; handle cache). See the `$ret_area` doc for the full page layout.
+  ;; The arena starts at `$ret_area + 2560`.
+  ;; Offset 2560 = 512 (short-lived ret-slots) + 2048
+  ;; (`$descriptor_table`, 128 × 16-byte slots).
+  ;; See the `$ret_area` doc for the full page layout.
   ;;
-  ;; These 62848 bytes are enough for realistic preview1 use. If the
+  ;; These 62976 bytes are enough for realistic preview1 use. If the
   ;; arguments or the environment need more, the arena continues in a
   ;; new block from the embed's `cabi_realloc`. The old block is never
   ;; freed, because the host still uses it. A block has exactly one
@@ -819,10 +1223,10 @@
     i32.eqz
     if
       call $ensure_ret_area
-      i32.const 2688
+      i32.const 2560
       i32.add
       global.set $arena_base
-      i32.const 62848
+      i32.const 62976
       global.set $arena_size
     end
     ;; cur = (arena_cur + align - 1) & ~(align - 1)
@@ -862,11 +1266,8 @@
       i32.le_u
       select
       global.set $arena_size
-      i32.const 0     ;; old_ptr
-      i32.const 0     ;; old_size
-      i32.const 65536 ;; align (page)
       global.get $arena_size
-      call $main_cabi_realloc
+      call $alloc_pages
       global.set $arena_base
       i32.const 0
       local.set $cur
@@ -878,122 +1279,77 @@
     global.get $arena_base
     local.get $cur
     i32.add)
-  ;; Helper: drop every descriptor handle in a freshly lifted
-  ;; `get-directories` list. Each `get-directories` call hands out
-  ;; new `own<descriptor>` handles, so callers that only need the
-  ;; names (or that already cached the handles) must release them.
-  (func $drop_preopen_list (param $list_ptr i32) (param $list_len i32)
-    (local $i i32)
-    block $done
-      loop $next
-        local.get $i
-        local.get $list_len
-        i32.ge_u
-        br_if $done
-        local.get $list_ptr
-        local.get $i
-        i32.const 12
-        i32.mul
-        i32.add
-        i32.load offset=0
-        call $descriptor_drop
-        local.get $i
-        i32.const 1
-        i32.add
-        local.set $i
-        br $next
-      end
-    end)
 
   ;; Helper: return the number of preopens, lifting them via
-  ;; `get-directories` and caching their handles on first use.
-  ;; Handle `i` is stored at `$ret_area + 2564 + i * 4`, the count at
-  ;; `$ret_area + 2560`. At most 31 preopens are retained; any
-  ;; excess handles are dropped and those preopens are invisible.
-  ;; Caching keeps fd → handle resolution stable and avoids leaking
-  ;; a fresh set of host handles on every fd operation.
+  ;; `get-directories` on first use. The host writes the list and the
+  ;; names into the arena. They stay there, because each call would
+  ;; hand out new handles: the arena continues after them. Its base and
+  ;; size stay multiples of 128 for the alignment.
   (func $ensure_preopens (result i32)
-    (local $ra i32) (local $list_ptr i32) (local $list_len i32)
-    (local $n i32) (local $i i32) (local $h i32)
-    call $ensure_ret_area
-    local.set $ra
-    global.get $preopens_cached
+    (local $ra i32)
+    global.get $n_preopens
+    i32.const -1
+    i32.ne
     if
-      local.get $ra
-      i32.load offset=2560
+      global.get $n_preopens
       return
     end
+    call $ensure_ret_area
+    local.set $ra
     i32.const 0  global.set $arena_cur
-    i32.const 0  global.set $strings_sz
     i32.const 2  global.set $import_alloc_mode
     local.get $ra
     call $get_directories
     i32.const 0  global.set $import_alloc_mode
     local.get $ra
     i32.load offset=0
-    local.set $list_ptr
+    global.set $preopens
     local.get $ra
     i32.load offset=4
-    local.set $list_len
-    local.get $list_len
-    i32.const 31
-    i32.gt_u
-    if (result i32)
-      i32.const 31
-    else
-      local.get $list_len
-    end
-    local.set $n
-    block $done
-      loop $next
-        local.get $i
-        local.get $list_len
-        i32.ge_u
-        br_if $done
-        local.get $list_ptr
-        local.get $i
-        i32.const 12
-        i32.mul
-        i32.add
-        i32.load offset=0
-        local.set $h
-        local.get $i
-        local.get $n
-        i32.lt_u
-        if
-          local.get $ra
-          local.get $i
-          i32.const 2
-          i32.shl
-          i32.add
-          local.get $h
-          i32.store offset=2564
-        else
-          local.get $h
-          call $descriptor_drop
-        end
-        local.get $i
-        i32.const 1
-        i32.add
-        local.set $i
-        br $next
-      end
-    end
-    local.get $ra
-    local.get $n
-    i32.store offset=2560
+    global.set $n_preopens
+    global.get $arena_cur
+    i32.const 127
+    i32.add
+    i32.const -128
+    i32.and
+    global.set $arena_cur
+    global.get $arena_base
+    global.get $arena_cur
+    i32.add
+    global.set $arena_base
+    global.get $arena_size
+    global.get $arena_cur
+    i32.sub
+    global.set $arena_size
     i32.const 0  global.set $arena_cur
     i32.const 0  global.set $strings_sz
-    i32.const 1  global.set $preopens_cached
-    local.get $n)
+    global.get $n_preopens)
+
+  ;; Helper: return the address of the entry for `fd` in the list of
+  ;; preopens, or 0 if it is not a preopen.
+  (func $preopen_entry (param $fd i32) (result i32)
+    local.get $fd
+    i32.const 3
+    i32.sub
+    local.tee $fd                        ;; negative for stdio
+    call $ensure_preopens
+    i32.ge_u
+    if
+      i32.const 0
+      return
+    end
+    global.get $preopens
+    local.get $fd
+    i32.const 12
+    i32.mul
+    i32.add)
 
   ;; Helper: return the base of the `$descriptor_table`, initialising
-  ;; the handle slot (offset 0) of every entry, and of the 3 slots for
-  ;; stdio before it, to `-1` on first call. The rest is left
-  ;; uninitialised; it only matters after a successful
-  ;; `$alloc_fd_slot`, and `$path_open` sets it right after allocation.
+  ;; the first slots, and the 3 slots for stdio before them, on first
+  ;; call. Only the handle `-1` matters; `$path_open` sets the rest after
+  ;; a successful `$alloc_fd_slot`.
   (func $ensure_descriptor_table (result i32)
-    (local $base i32) (local $i i32)
+    (local $base i32)
     call $ensure_ret_area
     i32.const 512
     i32.add
@@ -1001,75 +1357,106 @@
     global.get $descriptor_table_inited
     i32.eqz
     if
-      i32.const -3               ;; the slots for fds 0, 1 and 2
-      local.set $i
-      block $done
-        loop $next
-          local.get $i
-          i32.const 128
-          i32.ge_s
-          br_if $done
-          local.get $base
-          local.get $i
-          i32.const 4              ;; slot stride 16 = 1 << 4
-          i32.shl
-          i32.add
-          i32.const -1
-          i32.store offset=0       ;; handle ← -1; the rest is left as-is
-          local.get $i
-          i32.const 1
-          i32.add
-          local.set $i
-          br $next
-        end
-      end
+      local.get $base
+      i32.const 48                 ;; the slots for fds 0, 1 and 2
+      i32.sub
+      i32.const 0xff
+      i32.const 2096               ;; (3 + 128) × 16
+      memory.fill
       i32.const 1
       global.set $descriptor_table_inited
     end
     local.get $base)
 
+  ;; Helper: return the address of a slot in the `$descriptor_table`, or
+  ;; 0 if the table does not have it. Slots -3, -2 and -1 are those of
+  ;; fds 0, 1 and 2.
+  (func $slot_addr (param $slot i32) (result i32)
+    local.get $slot
+    i32.const 128
+    i32.lt_s
+    if (result i32)
+      call $ensure_descriptor_table
+    else
+      global.get $more_fd_slots
+      i32.eqz
+      local.get $slot
+      i32.const 4224
+      i32.ge_u
+      i32.or
+      if
+        i32.const 0
+        return
+      end
+      global.get $more_fd_slots
+      i32.const 2048               ;; the size of the first 128 slots
+      i32.sub
+    end
+    local.get $slot
+    i32.const 4                    ;; slot stride 16 = 1 << 4
+    i32.shl
+    i32.add)
+
+  ;; Helper: the same for a slot that will be used: allocate the page with
+  ;; slots 128..4224 if it is missing. Returns 0 from slot 4224 on.
+  (func $ensure_slot (param $slot i32) (result i32)
+    local.get $slot
+    i32.const 128
+    i32.ge_s
+    local.get $slot
+    i32.const 4224
+    i32.lt_s
+    i32.and
+    global.get $more_fd_slots
+    i32.eqz
+    i32.and
+    if
+      i32.const 65536
+      call $alloc_pages
+      global.set $more_fd_slots
+      global.get $more_fd_slots
+      i32.const 0xff
+      i32.const 65536
+      memory.fill
+    end
+    local.get $slot
+    call $slot_addr)
+
   ;; Helper: find the first free slot in `$descriptor_table`, write
   ;; `handle` into its handle field, and return the slot index.
-  ;; Returns `-1` if the table is full (caller maps to `ENFILE=41`
-  ;; after dropping the handle). The flags and position fields are left
+  ;; Returns `-1` if the table is full (caller maps to `EMFILE=33`
+  ;; after dropping the handle). The other fields are left
   ;; untouched; callers (`$path_open`) set them explicitly after a
   ;; successful allocation.
   (func $alloc_fd_slot (param $handle i32) (result i32)
-    (local $base i32) (local $i i32) (local $entry i32)
-    call $ensure_descriptor_table
-    local.set $base
-    i32.const 0
-    local.set $i
-    block $done
-      loop $next
-        local.get $i
-        i32.const 128
-        i32.ge_u
-        br_if $done
-        local.get $base
-        local.get $i
-        i32.const 4              ;; slot stride 16 = 1 << 4
-        i32.shl
-        i32.add
-        local.tee $entry
-        i32.load offset=0
+    (local $i i32) (local $entry i32)
+    loop $next
+      local.get $i
+      call $ensure_slot
+      local.tee $entry
+      i32.eqz
+      if
         i32.const -1
-        i32.eq
-        if
-          local.get $entry
-          local.get $handle
-          i32.store offset=0
-          local.get $i
-          return
-        end
-        local.get $i
-        i32.const 1
-        i32.add
-        local.set $i
-        br $next
+        return
       end
+      local.get $entry
+      i32.load offset=0
+      i32.const -1
+      i32.eq
+      if
+        local.get $entry
+        local.get $handle
+        i32.store offset=0
+        local.get $i
+        return
+      end
+      local.get $i
+      i32.const 1
+      i32.add
+      local.set $i
+      br $next
     end
-    i32.const -1)
+    unreachable)
 
   ;; Helper: map `wasi:filesystem/types.error-code` ordinals (0..36)
   ;; to preview1 errno values (`<wasi/api.h>`). Ordinals follow the
@@ -1133,18 +1520,53 @@
       call $ensure_preopens
       i32.sub
       local.tee $slot
-      i32.const 128
-      i32.ge_u                           ;; preopens are negative here
+      i32.const 0
+      i32.lt_s                           ;; preopen, or a negative fd
       if
         i32.const 0
         return
       end
     end
-    call $ensure_descriptor_table
     local.get $slot
-    i32.const 4                          ;; slot stride 16 = 1 << 4
-    i32.shl
-    i32.add)
+    call $slot_addr)
+
+  ;; Helper: return the address of the slot of `fd` if it is open. Returns
+  ;; 0 for preopens, and for a standard stream that no file has replaced.
+  (func $open_slot_addr (param $fd i32) (result i32)
+    (local $slot_addr i32)
+    local.get $fd
+    call $fd_slot_addr
+    local.tee $slot_addr
+    if
+      local.get $slot_addr
+      i32.const 0
+      local.get $slot_addr
+      i32.load offset=0
+      i32.const 0
+      i32.ge_s
+      select
+      return
+    end
+    i32.const 0)
+
+  ;; Helper: the same, but returns 0 also if the file was not opened for
+  ;; `access`, which is reading (1) or writing (2).
+  (func $file_slot_addr (param $fd i32) (param $access i32) (result i32)
+    (local $slot_addr i32)
+    local.get $fd
+    call $open_slot_addr
+    local.tee $slot_addr
+    if
+      local.get $slot_addr
+      i32.const 0
+      local.get $slot_addr
+      i32.load8_u offset=5
+      local.get $access
+      i32.and
+      select
+      return
+    end
+    i32.const 0)
 
   ;; Helper: whether `fd` is 0, 1 or 2 and no file has replaced the
   ;; standard stream.
@@ -1213,44 +1635,25 @@
     (param $out_n_preopens_ptr i32)
     (param $out_slot_addr_ptr i32)
     (result i32)
-    (local $ra i32) (local $idx i32)
-    (local $list_len i32) (local $handle i32)
-    (local $slot_addr i32)
+    (local $entry i32) (local $slot_addr i32)
     local.get $fd
     call $is_std_stream
     if
       i32.const 8                       ;; EBADF for stdio
       return
     end
-    local.get $fd
-    i32.const 3
-    i32.sub
-    local.set $idx
-    ;; Resolve preopens (cached after the first lift).
-    call $ensure_preopens
-    local.set $list_len
-    call $ensure_ret_area
-    local.set $ra
     ;; Publish n_preopens to the caller.
     local.get $out_n_preopens_ptr
-    local.get $list_len
+    call $ensure_preopens
     i32.store
-    local.get $idx
-    local.get $list_len
-    i32.lt_u
+    local.get $fd
+    call $preopen_entry
+    local.tee $entry
     if
-      ;; preopen: handle = cache[idx]; slot_addr = 0
-      local.get $ra
-      local.get $idx
-      i32.const 2
-      i32.shl
-      i32.add
-      i32.load offset=2564
-      local.set $handle
-      i32.const 0  global.set $arena_cur
-      i32.const 0  global.set $strings_sz
+      ;; preopen: slot_addr = 0
       local.get $out_handle_ptr
-      local.get $handle
+      local.get $entry
+      i32.load offset=0
       i32.store
       local.get $out_slot_addr_ptr
       i32.const 0
@@ -1258,32 +1661,18 @@
       i32.const 0
       return
     end
-    ;; user fd: bounds check; table lookup.
+    ;; user fd: table lookup.
     local.get $fd
-    call $fd_slot_addr
+    call $open_slot_addr
     local.tee $slot_addr
     i32.eqz
     if
-      i32.const 0  global.set $arena_cur
-      i32.const 0  global.set $strings_sz
-      i32.const 8                       ;; EBADF — past max user fds
+      i32.const 8                       ;; EBADF — not open
       return
     end
+    local.get $out_handle_ptr
     local.get $slot_addr
     i32.load offset=0
-    local.tee $handle
-    i32.const 0
-    i32.lt_s
-    if
-      i32.const 0  global.set $arena_cur
-      i32.const 0  global.set $strings_sz
-      i32.const 8                       ;; EBADF — free slot
-      return
-    end
-    i32.const 0  global.set $arena_cur
-    i32.const 0  global.set $strings_sz
-    local.get $out_handle_ptr
-    local.get $handle
     i32.store
     local.get $out_slot_addr_ptr
     local.get $slot_addr
@@ -1641,13 +2030,14 @@
   ;; `wasi:cli/{stdout,stderr}.get-{stdout,stderr}` handles +
   ;; `$write_iovecs`.
   ;;
-  ;; User-opened files (fd ≥ 3): `$resolve_fd` to a descriptor
-  ;; handle + slot_addr, open a fresh `output-stream` via
+  ;; User-opened files (fd ≥ 3): look up the slot with the descriptor
+  ;; handle, open a fresh `output-stream` via
   ;; `descriptor.write-via-stream(position)`, stream every iovec
   ;; through `output-stream.blocking-write-and-flush`, drop the
   ;; stream, and advance the slot's tracked position by total
   ;; bytes written. Mirrors `$fd_read`'s shape (one stream churn
-  ;; per preview1 call). Preopens are not writeable → EBADF.
+  ;; per preview1 call). Preopens and files that were not opened for
+  ;; writing are not writeable → EBADF.
   ;; With `FDFLAGS_APPEND`, use `descriptor.append-via-stream` instead,
   ;; and move the tracked position to the end of the file.
   ;;
@@ -1678,34 +2068,27 @@
       call $write_iovecs
       return
     end
-    ;; User-opened fd path. Resolve to (handle, slot_addr);
-    ;; preopens (slot_addr == 0) → EBADF since they're
+    ;; User-opened fd path. Preopens → EBADF since they're
     ;; directories, not writeable streams.
     call $ensure_ret_area
     local.set $ra
     local.get 0
-    local.get $ra                      ;; out_handle_ptr
-    local.get $ra  i32.const 4 i32.add ;; out_n_preopens_ptr
-    local.get $ra  i32.const 8 i32.add ;; out_slot_addr_ptr
-    call $resolve_fd
-    local.tee $err
-    if  local.get $err  return  end
-    local.get $ra
-    i32.load offset=8
+    i32.const 2                          ;; writing
+    call $file_slot_addr
     local.tee $slot_addr
     i32.eqz
     if
       i32.const 8                        ;; EBADF
       return
     end
-    local.get $ra
+    local.get $slot_addr
     i32.load offset=0
     local.set $handle
     local.get $slot_addr
     i64.load offset=8
     local.set $position
     local.get $slot_addr
-    i32.load offset=4                    ;; FDFLAGS_APPEND
+    i32.load8_u offset=4                 ;; FDFLAGS_APPEND
     if (result i32)
       local.get $handle
       local.get 1   ;; iovs
@@ -1733,7 +2116,7 @@
       return
     end
     local.get $slot_addr
-    i32.load offset=4
+    i32.load8_u offset=4
     if
       ;; The write started at the end of the file, wherever that was, so
       ;; the end is now the position (`descriptor.stat` result area at
@@ -1765,37 +2148,26 @@
   ;; `offset` without touching the per-fd position, also with
   ;; `FDFLAGS_APPEND`. Stdio returns
   ;; ESPIPE (matches `fd_seek` stdio behaviour); preopens / unknown
-  ;; user fds return EBADF.
+  ;; user fds / files that were not opened for writing return EBADF.
   (func $fd_pwrite (type $fd_pwrite_sig)
-    (local $ra i32) (local $handle i32) (local $slot_addr i32)
-    (local $err i32)
+    (local $slot_addr i32)
     local.get 0
     call $is_std_stream
     if
       i32.const 70                       ;; ESPIPE for stdio
       return
     end
-    call $ensure_ret_area
-    local.set $ra
     local.get 0
-    local.get $ra                        ;; out_handle_ptr
-    local.get $ra  i32.const 4 i32.add   ;; out_n_preopens_ptr
-    local.get $ra  i32.const 8 i32.add   ;; out_slot_addr_ptr
-    call $resolve_fd
-    local.tee $err
-    if  local.get $err  return  end
-    local.get $ra
-    i32.load offset=8
+    i32.const 2                          ;; writing
+    call $file_slot_addr
     local.tee $slot_addr
     i32.eqz
     if
-      i32.const 8                        ;; EBADF — preopens not writeable
+      i32.const 8                        ;; EBADF
       return
     end
-    local.get $ra
-    i32.load offset=0
-    local.set $handle
-    local.get $handle
+    local.get $slot_addr
+    i32.load offset=0                    ;; handle
     local.get 3                          ;; explicit offset (i64)
     local.get 1                          ;; iovs
     local.get 2                          ;; iovs_len
@@ -1806,18 +2178,19 @@
   ;;
   ;; Strategy (mirrors the wasmtime reference adapter):
   ;;
-  ;;   1. Skip leading empty iovs. If all iovs are empty, succeed
+  ;;   1. Resolve fd → slot_addr. Files that were not opened for
+  ;;      reading return EBADF. Preopens and stdio
+  ;;      return EBADF, too — preview2 reading from a directory or
+  ;;      stdin descriptor requires extra wiring deferred to a
+  ;;      later subphase.
+  ;;   2. Skip leading empty iovs. If all iovs are empty, succeed
   ;;      with *nread=0 — wasi-libc treats that as EOF if it asked
   ;;      for any bytes.
-  ;;   2. Take the first non-empty iov's (buf, len). We don't loop
+  ;;   3. Take the first non-empty iov's (buf, len). We don't loop
   ;;      over remaining iovs — POSIX `readv` allows short reads
   ;;      and wasi-libc's caller handles continuation. True
   ;;      scatter-gather would require multiple host calls per
   ;;      preview1 invocation, with subtle EOF handling.
-  ;;   3. Resolve fd → (handle, slot_addr). Preopens and stdio
-  ;;      return EBADF — preview2 reading from a directory or
-  ;;      stdin descriptor requires extra wiring deferred to a
-  ;;      later subphase.
   ;;   4. Open a fresh `input-stream` via
   ;;      `descriptor.read-via-stream(position)`. On error, map
   ;;      `error-code` → errno and return.
@@ -1843,8 +2216,24 @@
     (local $buf i32) (local $buf_len i32)
     (local $ra i32) (local $handle i32) (local $slot_addr i32)
     (local $stream i32) (local $tag i32) (local $bytes_read i32)
-    (local $position i64) (local $err i32)
-    ;; 1. Skip leading empty iovs.
+    (local $position i64)
+    ;; 1. Resolve fd → slot_addr.
+    call $ensure_ret_area
+    local.set $ra
+    local.get 0
+    i32.const 1                         ;; reading
+    call $file_slot_addr
+    local.tee $slot_addr
+    i32.eqz
+    if
+      ;; Preopen / stdin path — not wired here. EBADF for now.
+      i32.const 8
+      return
+    end
+    local.get $slot_addr
+    i32.load offset=0
+    local.set $handle
+    ;; 2. Skip leading empty iovs.
     local.get 1
     local.set $iovs
     local.get 2
@@ -1879,29 +2268,6 @@
     local.get $iovs
     i32.load offset=0
     local.set $buf
-    ;; 2. Resolve fd → (handle, slot_addr).
-    call $ensure_ret_area
-    local.set $ra
-    local.get 0
-    local.get $ra                       ;; out_handle (offset 0)
-    local.get $ra  i32.const 4  i32.add ;; out_n_preopens (offset 4, ignored)
-    local.get $ra  i32.const 8  i32.add ;; out_slot_addr (offset 8)
-    call $resolve_fd
-    local.tee $err
-    if  local.get $err  return  end
-    local.get $ra
-    i32.load offset=0
-    local.set $handle
-    local.get $ra
-    i32.load offset=8
-    local.set $slot_addr
-    local.get $slot_addr
-    i32.eqz
-    if
-      ;; Preopen / stdin path — not wired here. EBADF for now.
-      i32.const 8
-      return
-    end
     local.get $slot_addr
     i64.load offset=8
     local.set $position
@@ -1996,7 +2362,7 @@
   ;; descriptor handle and `n_preopens` for the user-fd offset
   ;; computation in one go.
   (func $fd_close (type $fd_close_sig)
-    (local $entry i32) (local $handle i32)
+    (local $entry i32)
     local.get 0
     call $is_std_stream
     if
@@ -2013,9 +2379,9 @@
       i32.const 0                       ;; preopen close: no-op
       return
     end
-    ;; user fd: bounds check; drop + clear.
+    ;; user fd: drop + clear.
     local.get 0
-    call $fd_slot_addr
+    call $open_slot_addr
     local.tee $entry
     i32.eqz
     if
@@ -2024,14 +2390,6 @@
     end
     local.get $entry
     i32.load offset=0
-    local.tee $handle
-    i32.const 0
-    i32.lt_s
-    if
-      i32.const 8                       ;; EBADF — slot already free
-      return
-    end
-    local.get $handle
     call $descriptor_drop
     local.get 0
     local.get $entry
@@ -2055,7 +2413,7 @@
   ;;    `(tag=0, payload=descriptor handle)`; on error
   ;;    `(tag=1, payload=error-code ordinal)`.
   ;; 4. Allocate a slot in `$descriptor_table`; if full, drop the
-  ;;    new handle and return `ENFILE=41`.
+  ;;    new handle and return `EMFILE=33`.
   ;; 5. Write the resulting preview1 fd at `*opened_fd_ptr`.
   ;;
   ;; `fs_rights_inheriting` is advisory in preview1 with no preview2
@@ -2197,26 +2555,32 @@
     i32.lt_s
     if
       ;; Table full: drop the new handle to avoid leaking it host-side,
-      ;; return ENFILE=41 ("too many files open in system").
+      ;; return EMFILE=33 ("too many open files").
       local.get $payload
       call $descriptor_drop
-      i32.const 41
+      i32.const 33
       return
     end
     ;; 5b. Set the flags and zero the position for the new fd.
     ;;     `$alloc_fd_slot` writes only the handle field; the other
-    ;;     bytes carry stale garbage from a previous fd_close or from
-    ;;     the uninitialised cabi_realloc page.
-    call $ensure_descriptor_table
+    ;;     bytes carry stale garbage from a previous fd_close.
     local.get $slot
-    i32.const 4
-    i32.shl
-    i32.add
+    call $slot_addr
     local.tee $slot_addr
     local.get 7                         ;; fdflags
     i32.const 1                         ;; FDFLAGS_APPEND
     i32.and
-    i32.store offset=4
+    i32.store8 offset=4
+    local.get $slot_addr
+    ;; read (1), write (2). Without both, Wasmtime opens a file for
+    ;; reading, and its preview1 allows that.
+    local.get $desc_flags
+    local.get $desc_flags
+    i32.const 2
+    i32.and
+    i32.eqz
+    i32.or
+    i32.store8 offset=5
     local.get $slot_addr
     i64.const 0
     i64.store offset=8
@@ -2485,7 +2849,7 @@
     if
       local.get $fs_flags
       local.get $slot_addr
-      i32.load offset=4
+      i32.load8_u offset=4
       i32.or
       local.set $fs_flags
     end
@@ -2542,7 +2906,7 @@
       local.get 1
       i32.const 1                        ;; FDFLAGS_APPEND
       i32.and
-      i32.store offset=4
+      i32.store8 offset=4
     end
     i32.const 0)
 
@@ -2585,8 +2949,23 @@
     (local $buf i32) (local $buf_len i32)
     (local $ra i32) (local $handle i32) (local $slot_addr i32)
     (local $stream i32) (local $tag i32) (local $bytes_read i32)
-    (local $err i32)
-    ;; 1. Skip leading empty iovs.
+    ;; 1. Resolve fd → slot_addr.
+    call $ensure_ret_area
+    local.set $ra
+    local.get 0
+    i32.const 1                             ;; reading
+    call $file_slot_addr
+    local.tee $slot_addr
+    i32.eqz
+    if
+      ;; Preopen (directory) — pread on a dir is EBADF.
+      i32.const 8
+      return
+    end
+    local.get $slot_addr
+    i32.load offset=0
+    local.set $handle
+    ;; 2. Skip leading empty iovs.
     local.get 1
     local.set $iovs
     local.get 2
@@ -2620,29 +2999,6 @@
     local.get $iovs
     i32.load offset=0
     local.set $buf
-    ;; 2. Resolve fd → (handle, slot_addr).
-    call $ensure_ret_area
-    local.set $ra
-    local.get 0
-    local.get $ra                           ;; out_handle
-    local.get $ra  i32.const 4  i32.add     ;; out_n_preopens (ignored)
-    local.get $ra  i32.const 8  i32.add     ;; out_slot_addr
-    call $resolve_fd
-    local.tee $err
-    if  local.get $err  return  end
-    local.get $ra
-    i32.load offset=0
-    local.set $handle
-    local.get $ra
-    i32.load offset=8
-    local.set $slot_addr
-    local.get $slot_addr
-    i32.eqz
-    if
-      ;; Preopen (directory) — pread on a dir is EBADF.
-      i32.const 8
-      return
-    end
     ;; 3. Open input-stream at the explicit caller-supplied offset.
     local.get $handle
     local.get 3                             ;; offset (preview1 i64)
@@ -2920,6 +3276,15 @@
     local.get $ra
     i32.load offset=8
     local.set $from
+    ;; `fd_to` need not be open, so the page with its slot can be missing.
+    local.get 1
+    i32.const 3
+    i32.sub
+    local.get $ra
+    i32.load offset=4
+    i32.sub
+    call $ensure_slot
+    drop
     local.get 1
     call $fd_slot_addr
     local.tee $to
@@ -3964,11 +4329,9 @@
   ;;
   ;; wasi-libc walks preopens at startup by calling
   ;; `fd_prestat_get(fd)` for `fd = 3, 4, 5, …` until it returns
-  ;; `EBADF`. Each call lifts the full preopens list from the host
-  ;; via `wasi:filesystem/preopens.get-directories` into the bump
-  ;; arena (mode 2), looks up the `idx = fd - 3` entry, writes the
-  ;; preview1 `prestat` record, then resets the arena. No
-  ;; permanent allocation; each call is stateless.
+  ;; `EBADF`. Each call looks up the `idx = fd - 3` entry in the list
+  ;; that `$ensure_preopens` has lifted, and writes the preview1
+  ;; `prestat` record.
   ;;
   ;; preview1 `prestat` layout (8 bytes, align 4):
   ;;   offset 0: u8  tag (0 = PREOPENTYPE_DIR)
@@ -3981,160 +4344,54 @@
   ;; fd < 3 (stdio) returns `EBADF`; fd >= 3 + n_preopens also
   ;; returns `EBADF`, matching wasmtime's reference adapter.
   (func $fd_prestat_get (type $fd_prestat_get_sig)
-    (local $ra i32) (local $idx i32) (local $list_ptr i32)
-    (local $list_len i32) (local $entry i32) (local $name_len i32)
+    (local $entry i32)
     local.get 0
-    i32.const 3
-    i32.sub
-    local.tee $idx
-    i32.const 0
-    i32.lt_s
-    if
-      i32.const 8                ;; EBADF for stdio
-      return
-    end
-    ;; mode 2 (count) — the canon list backing + each per-name
-    ;; alloc land in the bump arena; nothing reaches the embed's
-    ;; heap.
-    i32.const 0  global.set $arena_cur
-    i32.const 0  global.set $strings_sz
-    i32.const 2  global.set $import_alloc_mode
-    call $ensure_ret_area
-    local.tee $ra
-    call $get_directories
-    i32.const 0  global.set $import_alloc_mode
-    local.get $ra
-    i32.load offset=0
-    local.set $list_ptr
-    local.get $ra
-    i32.load offset=4
-    local.set $list_len
-    ;; These handles are fresh; `$ensure_preopens` owns the cached
-    ;; ones. Only the names are needed here (they stay in the arena).
-    local.get $list_ptr
-    local.get $list_len
-    call $drop_preopen_list
-    ;; Match the `$ensure_preopens` cap so fd numbering agrees.
-    local.get $list_len
-    i32.const 31
-    i32.gt_u
-    if
-      i32.const 31
-      local.set $list_len
-    end
-    local.get $idx
-    local.get $list_len
-    i32.ge_u
-    if
-      i32.const 0  global.set $arena_cur
-      i32.const 0  global.set $strings_sz
-      i32.const 8                ;; EBADF — past the last preopen
-      return
-    end
-    ;; entry = list_ptr + idx * 12 (tuple stride is 12 bytes:
-    ;; descriptor handle i32, name_ptr i32, name_len i32)
-    local.get $list_ptr
-    local.get $idx
-    i32.const 12
-    i32.mul
-    i32.add
+    call $preopen_entry
     local.tee $entry
-    i32.load offset=8
-    local.set $name_len
+    i32.eqz
+    if
+      i32.const 8                ;; EBADF — stdio, or past the last preopen
+      return
+    end
     ;; Write prestat at prestat_ptr.
     local.get 1
     i32.const 0                  ;; tag + 3 pad bytes
     i32.store offset=0
     local.get 1
-    local.get $name_len
+    local.get $entry
+    i32.load offset=8            ;; name_len
     i32.store offset=4
-    ;; Cleanup.
-    i32.const 0  global.set $arena_cur
-    i32.const 0  global.set $strings_sz
     i32.const 0)
 
   ;; preview1 `fd_prestat_dir_name(fd, buf, buf_len) -> errno`.
-  ;; Same lift + lookup as `$fd_prestat_get`; instead of writing a
+  ;; Same lookup as `$fd_prestat_get`; instead of writing a
   ;; prestat record we `memory.copy` up to `buf_len` bytes of the
   ;; preopen's name into the caller's buffer. `buf_len` ≥ name_len
   ;; is the normal wasi-libc flow (the caller sized the buffer from
   ;; the preceding `fd_prestat_get`); we clamp defensively.
   (func $fd_prestat_dir_name (type $fd_prestat_dir_name_sig)
-    (local $ra i32) (local $idx i32) (local $list_ptr i32)
-    (local $list_len i32) (local $entry i32)
-    (local $name_ptr i32) (local $name_len i32) (local $copy_len i32)
+    (local $entry i32) (local $name_len i32)
     local.get 0
-    i32.const 3
-    i32.sub
-    local.tee $idx
-    i32.const 0
-    i32.lt_s
-    if
-      i32.const 8
-      return
-    end
-    i32.const 0  global.set $arena_cur
-    i32.const 0  global.set $strings_sz
-    i32.const 2  global.set $import_alloc_mode
-    call $ensure_ret_area
-    local.tee $ra
-    call $get_directories
-    i32.const 0  global.set $import_alloc_mode
-    local.get $ra
-    i32.load offset=0
-    local.set $list_ptr
-    local.get $ra
-    i32.load offset=4
-    local.set $list_len
-    ;; These handles are fresh; `$ensure_preopens` owns the cached
-    ;; ones. Only the names are needed here (they stay in the arena).
-    local.get $list_ptr
-    local.get $list_len
-    call $drop_preopen_list
-    ;; Match the `$ensure_preopens` cap so fd numbering agrees.
-    local.get $list_len
-    i32.const 31
-    i32.gt_u
-    if
-      i32.const 31
-      local.set $list_len
-    end
-    local.get $idx
-    local.get $list_len
-    i32.ge_u
-    if
-      i32.const 0  global.set $arena_cur
-      i32.const 0  global.set $strings_sz
-      i32.const 8
-      return
-    end
-    local.get $list_ptr
-    local.get $idx
-    i32.const 12
-    i32.mul
-    i32.add
+    call $preopen_entry
     local.tee $entry
-    i32.load offset=4
-    local.set $name_ptr
+    i32.eqz
+    if
+      i32.const 8                ;; EBADF
+      return
+    end
+    local.get 1                  ;; buf
+    local.get $entry
+    i32.load offset=4            ;; name_ptr
+    ;; min(buf_len, name_len)
+    local.get 2
     local.get $entry
     i32.load offset=8
-    local.set $name_len
-    ;; copy_len = min(buf_len, name_len)
+    local.tee $name_len
     local.get 2
     local.get $name_len
     i32.lt_u
-    if (result i32)
-      local.get 2
-    else
-      local.get $name_len
-    end
-    local.set $copy_len
-    local.get 1                  ;; buf
-    local.get $name_ptr
-    local.get $copy_len
+    select
     memory.copy
-    i32.const 0  global.set $arena_cur
-    i32.const 0  global.set $strings_sz
     i32.const 0)
 
   ;; ── args / environ ───────────────────────────────────────────

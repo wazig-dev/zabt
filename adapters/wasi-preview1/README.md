@@ -29,7 +29,9 @@ This directory ships:
       `wasi:io/streams.[method]{output,input}-stream.blocking-…`;
       `fd_write` uses `descriptor.append-via-stream` for descriptors
       with `FDFLAGS_APPEND`. Writes go to the host in parts of at most
-      4096 bytes, the limit of `blocking-write-and-flush`;
+      4096 bytes, the limit of `blocking-write-and-flush`. Reading from
+      a file that was only opened for writing, or the reverse, is
+      `EBADF`;
     * `fd_close` → `[resource-drop]descriptor`;
     * `fd_seek` (user-fd) → adapter-tracked position update
       (`SEEK_END` adds the size from `descriptor.stat`);
@@ -48,11 +50,11 @@ This directory ships:
       preview1 `dirent` records, skipping the entries before the
       cookie, with inode numbers from `descriptor.metadata-hash-at`;
     * `fd_prestat_get` / `fd_prestat_dir_name` →
-      `wasi:filesystem/preopens.get-directories` (the first 31
-      preopens);
+      `wasi:filesystem/preopens.get-directories`;
     * `path_open` → `descriptor.open-at`. Like all functions with paths,
       it returns `EILSEQ=25` for a path that is not valid UTF-8, because
-      preview2 hosts trap for it;
+      preview2 hosts trap for it. Up to 4224 files can be open at once,
+      then it returns `EMFILE=33`;
     * `path_create_directory`, `path_remove_directory`,
       `path_unlink_file`, `path_symlink`, `path_rename`,
       `path_link` → matching `descriptor.*-at` mutations;
@@ -88,6 +90,11 @@ This directory ships:
       with a larger buf when `bufused == buf_len`)
       (wazig-dev/zabt#180);
     * `random_get` → `wasi:random/random.get-random-bytes`;
+    * `poll_oneoff` → `wasi:io/poll.poll`, with pollables from
+      `wasi:clocks/monotonic-clock.subscribe-{duration, instant}` and,
+      for stdio, `wasi:io/streams.[method]{input,output}-stream.subscribe`.
+      Files are always ready. As in Wasmtime's preview1, a
+      directory or a closed descriptor is `EBADF` for the whole call;
     * `sched_yield` → trivial success;
     * `proc_raise` → `ENOSYS=52` (advisory; no preview2 equivalent);
     * `fd_fdstat_set_flags` → changes `FDFLAGS_APPEND`, which is
@@ -183,8 +190,8 @@ adapters/wasi-preview1/
       stub from the splicer.
     * `wasi:cli/exit@0.2.6.exit-with-code` — replaces the lossy
       `exit(result)` that the wasmtime adapter routes through.
-      The full preview2 import list (`wasi:cli/{exit, stdout,
-      stderr, environment}@0.2.6`, `wasi:io/{streams, error}@0.2.6`,
+      The full preview2 import list (`wasi:cli/{exit, stdin, stdout,
+      stderr, environment}@0.2.6`, `wasi:io/{streams, error, poll}@0.2.6`,
       `wasi:clocks/{wall-clock, monotonic-clock}@0.2.6`,
       `wasi:random/random@0.2.6`,
       `wasi:filesystem/{preopens, types}@0.2.6`) is enumerated in
@@ -223,7 +230,7 @@ adapters/wasi-preview1/
         `args_get`, `args_sizes_get`,
         `environ_get`, `environ_sizes_get`,
         `clock_time_get`, `clock_res_get`,
-        `random_get`,
+        `random_get`, `poll_oneoff`,
         `sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown`
         (sockets are inline `ENOSYS=52` stubs; the preview2
         `wasi:sockets/*` lift is deferred to wazig-dev/zabt#178).
