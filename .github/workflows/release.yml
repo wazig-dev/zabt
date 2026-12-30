@@ -114,10 +114,15 @@ jobs:
           # ghr can't read an archive with a window of more than 8 MiB.
           zstd -dc -M8MB "$PKGNAME.tzst" | tar -tf - > contents.txt
           test "$(grep -Ec '/bin/[^/]+$' contents.txt)" -eq 1
-          for file in LICENSE README.md SOURCE_PROVENANCE.md \
-            THIRD_PARTY_NOTICES.md LICENSES/miz-MIT.txt docs/oci.md \
-            docs/oci-authentication.md; do
-            grep -Fx "$PKGNAME/$file" contents.txt
+          for file in \
+            "$PKGNAME/LICENSE" \
+            "$PKGNAME/README.md" \
+            "$PKGNAME/SOURCE_PROVENANCE.md" \
+            "$PKGNAME/THIRD_PARTY_NOTICES.md" \
+            "$PKGNAME/LICENSES/miz-MIT.txt" \
+            "$PKGNAME/docs/oci.md" \
+            "$PKGNAME/docs/oci-authentication.md"; do
+            grep -Fx "$file" contents.txt
           done
 
       - name: Upload artifacts
@@ -126,36 +131,9 @@ jobs:
           name: ${{ matrix.name }}
           path: zabt-*.tzst
 
-  source:
-    name: Source archive
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          submodules: true
-
-      - name: Package source
-        shell: bash
-        run: |
-          PKGNAME="zabt-source"
-          git -c tar.umask=0022 archive --format=tar --prefix="$PKGNAME/" HEAD |
-            zstd -19 --zstd=wlog=23 -T0 -o "$PKGNAME.tzst"
-          zstd -dc -M8MB "$PKGNAME.tzst" | tar -tf - > contents.txt
-          for file in LICENSE README.md SOURCE_PROVENANCE.md \
-            THIRD_PARTY_NOTICES.md LICENSES/miz-MIT.txt docs/oci.md \
-            docs/oci-authentication.md src/tools/zabt.zig src/tools/oci.zig; do
-            grep -Fx "$PKGNAME/$file" contents.txt
-          done
-
-      - name: Upload artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: source
-          path: zabt-*.tzst
-
   release:
     name: Create Release
-    needs: [build, source]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -188,7 +166,7 @@ jobs:
 
             ## Changed
 
-            - **File names.** Every archive is a `.tzst` file, also for Windows, and neither its name nor the folder in it has the version. For example, `zabt-1.0.0-beta.2-linux-x64.tar.gz` is now `zabt-linux-x64.tzst`, and the source is `zabt-source.tzst`. The `ghr` commands are the same as before.
+            - **File names.** Every archive is a `.tzst` file, also for Windows, and neither its name nor the folder in it has the version. For example, `zabt-1.0.0-beta.2-linux-x64.tar.gz` is now `zabt-linux-x64.tzst`. There is no separate source archive, because GitHub adds the source to every release. The `ghr` commands are the same as before.
 
             ## Known issues
 

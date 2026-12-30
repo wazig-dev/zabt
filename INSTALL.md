@@ -22,14 +22,6 @@ ghr install wazig-dev/zabt@v1.0.0-beta.3
 gh attestation verify <archive> --repo wazig-dev/zabt
 ```
 
-Each archive is a tar file compressed with zstd, named after the platform, such as `zabt-windows-x64.tzst`. To extract one without `ghr`:
-
-```sh
-zstd -dc zabt-windows-x64.tzst | tar -xf -
-```
-
-The names have no version, so a link such as <https://github.com/wazig-dev/zabt/releases/latest/download/zabt-linux-x64.tzst> always gets the latest release. Releases up to `v1.0.0-beta.2` have the version in each name, and use `.tar.gz`.
-
 ## Upgrading from wabt
 
 Zabt was published as `wabt` from `cataggar/wabt` until version 3.0.0-dev.21. Its versions start again at 1.0.0-beta.1, so 1.0.0-beta.1 is newer than every `wabt` release.
