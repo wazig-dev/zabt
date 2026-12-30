@@ -264,11 +264,13 @@ in-flight cancellation must supply a capable backend.
 ## Error classes and troubleshooting
 
 Diagnostics are intentionally bounded and do not include credentials, bearer
-tokens, helper output, response bodies, or signed URL queries.
+tokens, helper output, response bodies, or signed URL queries. When a saved
+login was looked up, `authentication failed` and `authorization denied` name the
+file and the credential helper that it came from.
 
 | Diagnostic | Typical action |
 | --- | --- |
-| `authentication failed` | Refresh the credential, verify the auth-file/helper selection, or use the correct stdin mode. |
+| `authentication failed` | Refresh the credential, verify the auth-file/helper selection, or use the correct stdin mode. For a public package, use `--no-credential-discovery`. |
 | `authorization denied` | Grant the identity only the required pull or push permission for the repository. |
 | `content not found` | Check repository, tag/digest, and authorization that may conceal private content. |
 | `source or destination content is corrupt` / `invalid or corrupt OCI content` | Do not retry blindly; compare the immutable descriptor, declared size, and received SHA-256. |

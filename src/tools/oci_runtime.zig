@@ -249,6 +249,8 @@ pub const Runtime = struct {
     registry_destination_factory: RegistryDestinationFactory = .{},
     clock: ?Clock = null,
     wall_clock: ?WallClock = null,
+    source_lookup: zabt.oci.auth.CredentialLookup = .{},
+    destination_lookup: zabt.oci.auth.CredentialLookup = .{},
     graph_limits: zabt.oci.GraphLimits = .{},
     layout_failure_point: zabt.oci.LayoutFailurePoint = .none,
     stdin_buffer: [max_secret_bytes + 2]u8 = undefined,
@@ -373,6 +375,7 @@ pub const Runtime = struct {
                 .environment = self.environment,
                 .files = tracked_files,
                 .process = tracked_process,
+                .lookup = &self.source_lookup,
             },
             .deadline = .{ .at_ns = deadline_ns },
         };
@@ -454,6 +457,7 @@ pub const Runtime = struct {
                 .environment = self.environment,
                 .files = tracked_files,
                 .process = tracked_process,
+                .lookup = &self.destination_lookup,
             },
             .deadline = .{ .at_ns = deadline_ns },
         };

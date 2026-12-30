@@ -236,7 +236,8 @@ live/cloud registry behavior is used by tests.
   wipe-on-free storage. No discovery occurs.
 - `auth_file`: read only the named Docker or containers authentication file.
   A missing file, missing matching record, malformed record, unsupported
-  credential type, or configured helper failure is final.
+  credential type, configured helper failure, or a helper without a login is
+  final.
 - `discover`: search the documented ambient locations below.
 
 Explicit credentials and explicit authentication files never fall back to
@@ -251,6 +252,8 @@ Owned credentials, authorization values, decoded authentication data, helper
 output, and cached tokens are wiped before release where the standard-library
 ownership boundary permits it. Their formatting is redacted, and typed errors
 do not contain usernames, passwords, tokens, helper output, or helper stderr.
+A caller that sets `ResolutionContext.lookup` also gets the path of the file and
+the name of the helper that were used, for its error messages.
 
 ## Ambient discovery
 
@@ -265,8 +268,10 @@ do not contain usernames, passwords, tokens, helper output, or helper stderr.
 5. `$HOME/.dockercfg`.
 
 `USERPROFILE` is the testable Windows home fallback when `HOME` is absent.
-Missing ambient files and files without a matching registry may continue;
-malformed files, matching unsupported records, and helper failures stop.
+Missing ambient files, files without a matching registry, and helpers without a
+login for the registry continue with the next location, and without a login after
+the last one. Malformed files, matching unsupported records, and helper failures
+stop.
 Callers choose the path flavor, so tests never need a real home directory.
 
 Matching normalizes authority case while preserving explicit ports. Repository
@@ -296,9 +301,15 @@ values and secrets are never placed in arguments. Zabt never invokes `store`,
 Helper names, input, stdout, stderr, and duration are bounded. The process
 boundary must kill and reap timed-out helpers. Captured stderr is wiped and is
 never returned in diagnostics. Malformed output, the helper `<token>` identity
-form, nonzero exit, timeout, and output-limit failures are final and do not
-fall back to inline credentials. Registry source construction also clamps each
-helper invocation to the remaining absolute source deadline.
+form, a missing helper program, nonzero exit, timeout, and output-limit failures
+are final and do not fall back to inline credentials. Registry source
+construction also clamps each helper invocation to the remaining absolute source
+deadline.
+
+One nonzero exit is not a failure: a helper that has no login for the registry
+prints exactly `credentials not found in native keychain` on standard output.
+As in Docker, this means that there is no login. The file then counts as one
+without a matching registry, and its inline credentials are not used.
 
 ## Challenges and tokens
 

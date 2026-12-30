@@ -1,5 +1,8 @@
 const std = @import("std");
+const zabt = @import("zabt");
 const runtime_mod = @import("oci_runtime.zig");
+
+const CredentialLookup = zabt.oci.auth.CredentialLookup;
 
 pub const DescriptorV1 = struct {
     mediaType: []const u8,
@@ -181,18 +184,116 @@ pub fn writeDiagnostic(
     const writer = &allocating.writer;
     if (command) |name| {
         writer.print(
-            "error: zabt oci {s}: {s}\n",
+            "error: zabt oci {s}: {s}",
             .{ name, diagnosticText(err) },
         ) catch return error.OutOfMemory;
     } else {
         writer.print(
-            "error: zabt oci: {s}\n",
+            "error: zabt oci: {s}",
             .{diagnosticText(err)},
         ) catch return error.OutOfMemory;
     }
+    writeSavedLogin(runtime, writer, command, err) catch return error.OutOfMemory;
+    writer.writeByte('\n') catch return error.OutOfMemory;
     const bytes = allocating.toOwnedSlice() catch return error.OutOfMemory;
     defer runtime.allocator.free(bytes);
     runtime.writeStderr(bytes) catch return error.StderrWriteFailed;
+}
+
+/// Says which saved login was looked up, and where, when that can explain the
+/// error.
+fn writeSavedLogin(
+    runtime: *const runtime_mod.Runtime,
+    writer: *std.Io.Writer,
+    command: ?[]const u8,
+    err: anyerror,
+) std.Io.Writer.Error!void {
+    if (err != error.AuthenticationFailed and err != error.AuthorizationDenied) return;
+    const is_copy = if (command) |name| std.mem.eql(u8, name, "copy") else false;
+    const source = &runtime.source_lookup;
+    const endpoints = [_]struct { lookup: *const CredentialLookup, name: []const u8 }{
+        .{ .lookup = source, .name = if (is_copy) "source " else "" },
+        .{ .lookup = &runtime.destination_lookup, .name = if (is_copy) "destination " else "" },
+    };
+
+    // A failed lookup ends the command, so it is the cause.
+    const failed = for (endpoints) |endpoint| {
+        if (endpoint.lookup.outcome == .failed) break endpoint.lookup;
+    } else null;
+    if (failed) |lookup| {
+        const path = lookup.path() orelse return;
+        try writer.writeAll(": ");
+        if (lookup.helper()) |helper| {
+            try writer.print("the credential helper {s} from ", .{helper});
+        }
+        try writePath(runtime, writer, path);
+        try writer.print(" {s}", .{lookupFailureText(lookup)});
+    } else {
+        var separator: []const u8 = ": ";
+        for (endpoints) |endpoint| {
+            if (endpoint.lookup.outcome != .found) continue;
+            const path = endpoint.lookup.path() orelse continue;
+            try writer.print("{s}the {s}login is from ", .{ separator, endpoint.name });
+            separator = ", ";
+            if (endpoint.lookup.helper()) |helper| {
+                try writer.print("the credential helper {s} in ", .{helper});
+            }
+            try writePath(runtime, writer, path);
+        }
+    }
+
+    // Only a source can be public.
+    const source_is_cause = if (failed) |lookup|
+        lookup == source
+    else
+        source.outcome == .found and source.path() != null;
+    if (source_is_cause and source.discovered) {
+        try writer.print("; use {s} for public packages", .{
+            if (is_copy)
+                "--source-no-credential-discovery"
+            else
+                "--no-credential-discovery",
+        });
+    }
+}
+
+fn lookupFailureText(lookup: *const CredentialLookup) []const u8 {
+    const from_helper = lookup.helper() != null;
+    return switch (lookup.outcome.failed) {
+        error.AuthFileNotFound, error.CredentialHelperNotFound => "was not found",
+        error.AuthFileTooLarge => "is too large",
+        error.InvalidAuthFile => "could not be read or is not valid",
+        error.CredentialNotFound => "has no login for the registry",
+        error.InvalidCredential => "has an invalid login for the registry",
+        error.UnsupportedCredentialType => if (from_helper)
+            "gave a kind of login that is not supported"
+        else
+            "has an entry for the registry that is empty or not supported",
+        error.InvalidCredentialHelperName => "names an invalid credential helper",
+        error.CredentialHelperFailed => "failed",
+        error.CredentialHelperDeadlineExceeded => "took too long",
+        error.CredentialHelperOutputTooLarge,
+        error.InvalidCredentialHelperOutput,
+        => "gave invalid output",
+        else => "could not be used",
+    };
+}
+
+fn writePath(
+    runtime: *const runtime_mod.Runtime,
+    writer: *std.Io.Writer,
+    path: []const u8,
+) std.Io.Writer.Error!void {
+    if (runtime.environment) |environment| {
+        const home = environment.get("HOME") orelse environment.get("USERPROFILE") orelse "";
+        if (home.len > 1 and path.len > home.len and
+            std.mem.startsWith(u8, path, home) and
+            (path[home.len] == '/' or path[home.len] == '\\'))
+        {
+            return writer.print("~{s}", .{path[home.len..]});
+        }
+    }
+    return writer.writeAll(path);
 }
 
 pub fn mapExecutionError(err: anyerror) ExecutionError {

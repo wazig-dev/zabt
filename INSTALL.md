@@ -13,7 +13,7 @@ ghr install wazig-dev/zabt
 To install a specific version:
 
 ```sh
-ghr install wazig-dev/zabt@v1.0.0-beta.3
+ghr install wazig-dev/zabt@v1.0.0-beta.4
 ```
 
 `ghr` checks downloads against their GitHub build attestations. To check a downloaded archive yourself:
