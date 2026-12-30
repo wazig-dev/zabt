@@ -271,7 +271,7 @@ the lookup itself failed, because either registry can have refused a login.
 
 | Diagnostic | Typical action |
 | --- | --- |
-| `authentication failed` | Refresh the credential, verify the auth-file/helper selection, or use the correct stdin mode. For a public package, use `--no-credential-discovery`. |
+| `authentication failed` | Refresh the credential, verify the auth-file/helper selection, or use the correct stdin mode. For a public package, use `--no-credential-discovery`, or `--source-no-credential-discovery` with `copy`. |
 | `authorization denied` | Grant the identity only the required pull or push permission for the repository. |
 | `content not found` | Check repository, tag/digest, and authorization that may conceal private content. |
 | `source or destination content is corrupt` / `invalid or corrupt OCI content` | Do not retry blindly; compare the immutable descriptor, declared size, and received SHA-256. |

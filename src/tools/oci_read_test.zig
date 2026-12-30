@@ -1313,10 +1313,10 @@ test "a refused saved login is named only when it must be the cause" {
 
     capture.reset();
     runtime.source_lookup = .{};
-    runtime.destination_lookup = foundLookup("/push.json", "");
+    runtime.destination_lookup = foundLookup("/caf\u{e9}/\x1b[31m\u{9b}\xff.json", "");
     try output.writeDiagnostic(&runtime, "push", error.AuthenticationFailed);
     try std.testing.expectEqualStrings(
-        "error: zabt oci push: authentication failed: the login is from /push.json\n",
+        "error: zabt oci push: authentication failed: the login is from /caf\u{e9}/?[31m??.json\n",
         capture.stderr(),
     );
 }

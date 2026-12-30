@@ -288,10 +288,35 @@ fn writePath(
             std.mem.startsWith(u8, path, home) and
             (path[home.len] == '/' or path[home.len] == '\\'))
         {
-            return writer.print("~{s}", .{path[home.len..]});
+            try writer.writeByte('~');
+            return writePrintable(writer, path[home.len..]);
         }
     }
-    return writer.writeAll(path);
+    return writePrintable(writer, path);
+}
+
+/// Replaces control characters, which could change what a terminal shows.
+fn writePrintable(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var index: usize = 0;
+    while (index < text.len) {
+        const length = std.unicode.utf8ByteSequenceLength(text[index]) catch 0;
+        const end = index + length;
+        const character: ?u21 = if (length == 0 or end > text.len)
+            null
+        else
+            std.unicode.utf8Decode(text[index..end]) catch null;
+        if (character) |value| {
+            if (value >= 0x20 and (value < 0x7f or value > 0x9f)) {
+                try writer.writeAll(text[index..end]);
+            } else {
+                try writer.writeByte('?');
+            }
+            index = end;
+        } else {
+            try writer.writeByte('?');
+            index += 1;
+        }
+    }
 }
 
 pub fn mapExecutionError(err: anyerror) ExecutionError {
