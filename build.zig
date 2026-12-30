@@ -987,6 +987,8 @@ pub fn build(b: *std.Build) void {
     // ── wasi-preview1 adapter regression gate ──────────────────────────
     // Runs `tests/adapter/files.wat` on Wasmtime with both adapters. Not in
     // the default `test` aggregate, because it needs `wasmtime` in PATH.
+    // Not for Windows: the command line is too long for it, and files give
+    // other errors there.
     const adapter_test_core = b.addRunArtifact(zabt_exe);
     adapter_test_core.addArgs(&.{ "text", "parse" });
     adapter_test_core.addFileArg(b.path("tests/adapter/files.wat"));
