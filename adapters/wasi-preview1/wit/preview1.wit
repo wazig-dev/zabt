@@ -33,10 +33,8 @@ world command {
 
     /// Opaque resource referenced by `wasi:io/streams.stream-error`'s
     /// `last-operation-failed(own<error>)` payload. The adapter
-    /// never lifts an `error` itself but the world must declare the
-    /// resource so `streams`'s `use error.{error};` resolves against
-    /// the world-level type indexspace — matching wasmtime's
-    /// reference adapter shape.
+    /// passes it to `wasi:filesystem/types.filesystem-error-code` for
+    /// the errno, and drops it.
     import wasi:io/error@0.2.6;
 
     /// Backs preview1 `poll_oneoff`, with pollables from

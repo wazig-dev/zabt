@@ -39,8 +39,8 @@
 ;;     import-alloc override (mode 1). Stdio currently → EBADF.
 ;;     So do files that were not opened for reading, and in `fd_write`
 ;;     and `fd_pwrite` those that were not opened for writing.
-;;   * `fd_close` — for stdio + preopens, no-op (matches wasmtime);
-;;     for user-opened fds, drops the descriptor handle via
+;;   * `fd_close` — for preopens, no-op; for stdio, marks the fd as
+;;     closed, so `path_open` can use it; for user-opened fds, drops the descriptor handle via
 ;;     `[resource-drop]descriptor` and frees the slot.
 ;;   * `fd_renumber` — moves the slot. A file can also replace
 ;;     fd 0, 1 or 2.
@@ -135,7 +135,7 @@
 ;;     `poll_oneoff`;
 ;;   * `wasi:io/error@0.2.6` — the resource the streams interface's
 ;;     `stream-error.last-operation-failed(own<error>)` payload
-;;     references;
+;;     references, and its `[resource-drop]error`;
 ;;   * `wasi:random/random@0.2.6.get-random-bytes` — backing for the
 ;;     preview1 `random_get` import;
 ;;   * `wasi:clocks/wall-clock@0.2.6.{now, resolution}` +
@@ -152,7 +152,8 @@
 ;;     get-flags, create-directory-at, remove-directory-at,
 ;;     unlink-file-at, symlink-at, rename-at, link-at, sync,
 ;;     sync-data, read-directory, advise, readlink-at}`,
-;;     `[resource-drop]descriptor`, plus
+;;     `[resource-drop]descriptor`, `filesystem-error-code` for
+;;     the errno of a stream error, plus
 ;;     `[method]directory-entry-stream.read-directory-entry`
 ;;     + `[resource-drop]directory-entry-stream`.
 ;;   * `wasi:cli/terminal-{input,output,stdin,stdout,stderr}@0.2.6`
