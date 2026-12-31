@@ -2,9 +2,9 @@
 ;;
 ;; `_start` runs it with the command adapter, and `files.test` with the
 ;; reactor adapter. The result is the number of the first check that failed, or 0.
-;; Fd 3 has to be a directory for the files, and fds 4 to 43 the one with this
-;; file. There is no `cabi_realloc`, so the adapter gets its memory from the
-;; fallback of `zabt component new`.
+;; Fd 3 has to be a directory for the files, fds 4 to 43 the one with this
+;; file, and fd 44 `/dev`. There is no `cabi_realloc`, so the adapter gets its
+;; memory from the fallback of `zabt component new`.
 (module
   (import "wasi_snapshot_preview1" "path_open"
     (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -61,6 +61,7 @@
   (data (i32.const 1040) "12345xxyzw!")
   (data (i32.const 1056) "d/subef")
   (data (i32.const 1064) "files.wat")
+  (data (i32.const 1073) "full")
 
   (global $failed (mut i32) (i32.const 0))
 
@@ -108,6 +109,12 @@
   (func $has_append_flag (param $fd i32) (result i32)
     (call $check (i32.const 3) (i32.eqz (call $fd_fdstat_get (local.get $fd) (i32.const 64))))
     (i32.and (i32.load16_u (i32.const 66)) (i32.const 1)))
+
+  ;; FD_READ (2) and FD_WRITE (0x40), from which wasi-libc gets the access mode.
+  (func $check_access (param $number i32) (param $fd i32) (param $expected i32)
+    (call $check (local.get $number) (i32.eqz (call $fd_fdstat_get (local.get $fd) (i32.const 64))))
+    (call $check (local.get $number)
+      (i32.eq (i32.and (i32.load (i32.const 72)) (i32.const 0x42)) (local.get $expected))))
 
   (func $test_append (local $fd i32)
     (local.set $fd (call $open (i32.const 1024) (i32.const 9) (i32.const 0))) ;; CREAT, TRUNC
@@ -160,7 +167,10 @@
     ;; Preopens and the standard streams stay.
     (call $check (i32.const 40) (i32.eq (call $fd_renumber (i32.const 3) (local.get $a)) (i32.const 58)))
     (call $check (i32.const 41) (i32.eq (call $fd_renumber (i32.const 2) (local.get $a)) (i32.const 8)))
-    (call $check (i32.const 42) (i32.eqz (call $fd_renumber (i32.const 2) (i32.const 2)))))
+    (call $check (i32.const 42) (i32.eqz (call $fd_renumber (i32.const 2) (i32.const 2))))
+    ;; The next file gets the closed fd. It stays open until `$test_close_stdio`.
+    (call $check (i32.const 43)
+      (i32.eq (call $open (i32.const 1024) (i32.const 0) (i32.const 0)) (i32.const 1))))
 
   (func $test_inode_numbers (local $fd i32)
     (call $check (i32.const 50) (i32.eqz (call $path_filestat_get
@@ -231,6 +241,7 @@
   ;; A descriptor that was opened only for writing or reading: EBADF.
   (func $test_access_modes (local $fd i32)
     (local.set $fd (call $open_for (i64.const 0x40) (i32.const 1024) (i32.const 9) (i32.const 0)))
+    (call $check_access (i32.const 113) (local.get $fd) (i32.const 0x40))
     (call $write (i32.const 100) (local.get $fd) (i32.const 1040) (i32.const 5))
     (call $seek_to_start (local.get $fd))
     (call $check (i32.const 101)
@@ -240,6 +251,7 @@
     (call $check (i32.const 103) (i32.eqz (call $fd_close (local.get $fd))))
     ;; With APPEND, and with nothing to write.
     (local.set $fd (call $open_for (i64.const 2) (i32.const 1024) (i32.const 0) (i32.const 1)))
+    (call $check_access (i32.const 114) (local.get $fd) (i32.const 2))
     (call $check (i32.const 104)
       (i32.eq (call $fd_write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32)) (i32.const 8)))
     (call $check (i32.const 105) (i32.eqz (call $fd_fdstat_set_flags (local.get $fd) (i32.const 0))))
@@ -254,9 +266,13 @@
     (call $check (i32.const 110) (i32.eqz (call $fd_close (local.get $fd))))
     ;; As in Wasmtime's preview1, reading also works without any rights.
     (local.set $fd (call $open_for (i64.const 0) (i32.const 1024) (i32.const 0) (i32.const 0)))
+    (call $check_access (i32.const 115) (local.get $fd) (i32.const 2))
     (call $check (i32.const 111)
       (i32.eqz (call $fd_read (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32))))
-    (call $check (i32.const 112) (i32.eqz (call $fd_close (local.get $fd)))))
+    (call $check (i32.const 112) (i32.eqz (call $fd_close (local.get $fd))))
+    (local.set $fd (call $open (i32.const 1024) (i32.const 0) (i32.const 0)))
+    (call $check_access (i32.const 116) (local.get $fd) (i32.const 0x42))
+    (call $check (i32.const 117) (i32.eqz (call $fd_close (local.get $fd)))))
 
   ;; More files than fit into the adapter's first table.
   (func $test_many_files (local $first i32) (local $i i32) (local $fd i32)
@@ -384,22 +400,69 @@
     (call $check (i32.const 182)
       (i32.eqz (call $fd_prestat_dir_name (i32.const 43) (i32.const 48) (i32.const 3))))
     (call $check (i32.const 183) (i32.eq (i32.load (i32.const 48)) (i32.const 0x30342f))) ;; "/40"
-    (call $check (i32.const 184) (i32.eq (call $fd_prestat_get (i32.const 44) (i32.const 48)) (i32.const 8)))
+    (call $check (i32.const 184) (i32.eq (call $fd_prestat_get (i32.const 45) (i32.const 48)) (i32.const 8)))
     (call $check (i32.const 185) (i32.eqz (call $path_filestat_get
       (i32.const 43) (i32.const 0) (i32.const 1064) (i32.const 9) (i32.const 128)))))
 
   ;; To a descriptor that is not open, in the table that the adapter only gets
-  ;; for this. The limit is 3 + 41 preopens + 4224.
+  ;; for this. The limit is 3 + 42 preopens + 4224.
   (func $test_renumber_far (local $fd i32)
     (local.set $fd (call $open (i32.const 1024) (i32.const 0) (i32.const 0)))
     (call $check (i32.const 190) (i32.eqz (call $fd_renumber (local.get $fd) (i32.const 512))))
     (call $check (i32.const 191) (i32.eq (call $fd_close (local.get $fd)) (i32.const 8)))
     (call $check_position (i32.const 192) (i32.const 512) (i64.const 0))
-    (call $check (i32.const 193) (i32.eq (call $fd_renumber (i32.const 512) (i32.const 4268)) (i32.const 8)))
+    (call $check (i32.const 193) (i32.eq (call $fd_renumber (i32.const 512) (i32.const 4269)) (i32.const 8)))
     (call $check (i32.const 194) (i32.eq (call $fd_renumber (i32.const 512) (i32.const -1)) (i32.const 8)))
-    (call $check (i32.const 195) (i32.eqz (call $fd_renumber (i32.const 512) (i32.const 4267))))
-    (call $check (i32.const 196) (i32.eqz (call $fd_close (i32.const 4267))))
+    (call $check (i32.const 195) (i32.eqz (call $fd_renumber (i32.const 512) (i32.const 4268))))
+    (call $check (i32.const 196) (i32.eqz (call $fd_close (i32.const 4268))))
     (call $check (i32.const 197) (i32.eq (call $fd_close (i32.const 512)) (i32.const 8))))
+
+  ;; Writing to `/dev/full` is ENOSPC. Only Linux has it.
+  (func $test_full_disk (local $fd i32)
+    (if (i32.eqz (call $path_open (i32.const 44) (i32.const 0) (i32.const 1073) (i32.const 4)
+        (i32.const 0) (i64.const 0x40) (i64.const 0) (i32.const 0) (i32.const 40)))
+      (then
+        (local.set $fd (i32.load (i32.const 40)))
+        (call $check_access (i32.const 200) (local.get $fd) (i32.const 0x40))
+        (call $iovec (i32.const 65536) (i32.const 5000))
+        (call $check (i32.const 201)
+          (i32.eq (call $fd_write (local.get $fd) (i32.const 0) (i32.const 1) (i32.const 32)) (i32.const 51)))
+        (call $check (i32.const 202) (i32.eq
+          (call $fd_pwrite (local.get $fd) (i32.const 0) (i32.const 1) (i64.const 0) (i32.const 32))
+          (i32.const 51)))
+        (call $check (i32.const 203) (i32.eqz (call $fd_close (local.get $fd)))))))
+
+  ;; Closed standard streams are EBADF. A file can still replace them, and the
+  ;; next files that are opened get their descriptors.
+  (func $test_close_stdio (local $fd i32)
+    (local.set $fd (call $open (i32.const 1024) (i32.const 0) (i32.const 0)))
+    (call $check (i32.const 210) (i32.eqz (call $fd_close (i32.const 0))))
+    (call $check (i32.const 211) (i32.eq (call $fd_close (i32.const 0)) (i32.const 8)))
+    (call $check (i32.const 212) (i32.eq (call $fd_fdstat_get (i32.const 0) (i32.const 64)) (i32.const 8)))
+    (call $subscription (i32.const 0) (i32.const 1) (i32.const 0) (i64.const 0) (i32.const 0))
+    (call $poll (i32.const 213) (i32.const 1) (i32.const -8))
+    (call $check (i32.const 214) (i32.eqz (call $fd_close (i32.const 2))))
+    (call $iovec (i32.const 1040) (i32.const 1))
+    (call $check (i32.const 215)
+      (i32.eq (call $fd_write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 32)) (i32.const 8)))
+    (call $check (i32.const 216) (i32.eq (call $fd_renumber (i32.const 2) (i32.const 2)) (i32.const 8)))
+    (call $check (i32.const 217) (i32.eqz (call $fd_renumber (local.get $fd) (i32.const 2))))
+    (call $write (i32.const 218) (i32.const 2) (i32.const 1040) (i32.const 1))
+    (call $check (i32.const 219) (i32.eqz (call $fd_close (i32.const 2))))
+    ;; Free are 0, 2 and `fd`, from which the file was moved. With APPEND.
+    (call $check (i32.const 220) (i32.eqz (call $open (i32.const 1024) (i32.const 0) (i32.const 1))))
+    (call $check (i32.const 221) (call $has_append_flag (i32.const 0)))
+    (call $check_position (i32.const 222) (i32.const 0) (i64.const 0))
+    (call $check (i32.const 223) (i32.eqz (call $fd_close (i32.const 1))))
+    (call $check (i32.const 224)
+      (i32.eq (call $open (i32.const 1024) (i32.const 0) (i32.const 0)) (i32.const 1)))
+    (call $write (i32.const 225) (i32.const 1) (i32.const 1040) (i32.const 8))
+    (call $check_content (i32.const 226) (i32.const 0) (i64.const 0) (i64.const 0x7978783534333231))
+    (call $check (i32.const 227)
+      (i32.eq (call $open (i32.const 1024) (i32.const 0) (i32.const 0)) (i32.const 2)))
+    (call $check (i32.const 228) (i32.eqz (call $has_append_flag (i32.const 2))))
+    (call $check (i32.const 229)
+      (i32.eq (call $open (i32.const 1024) (i32.const 0) (i32.const 0)) (local.get $fd))))
 
   (func $test (export "zabt:adapter-test/files#test") (result i32)
     (call $test_append)
@@ -414,6 +477,8 @@
     (call $test_poll)
     (call $test_poll_many)
     (call $test_folders)
+    (call $test_full_disk)
+    (call $test_close_stdio)
     (global.get $failed))
 
   ;; `build.zig` passes 150 arguments with 1000 bytes each. The adapter's

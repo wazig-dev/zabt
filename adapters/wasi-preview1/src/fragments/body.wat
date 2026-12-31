@@ -83,6 +83,15 @@
   (import "wasi:io/streams@0.2.6" "[resource-drop]output-stream"
     (func $output_stream_drop (type $i32_void)))
 
+  ;; `wasi:filesystem/types.filesystem-error-code(err: borrow<error>) ->
+  ;; option<error-code>` gives the reason of a failed stream operation.
+  ;; `$stream_errno` uses it and drops the `error`. 2-byte ret-area: tag
+  ;; u8 at 0 (1 = some), `error-code` ordinal u8 at 1.
+  (import "wasi:filesystem/types@0.2.6" "filesystem-error-code"
+    (func $filesystem_error_code (type $descriptor_void_sig)))
+  (import "wasi:io/error@0.2.6" "[resource-drop]error"
+    (func $error_drop (type $i32_void)))
+
   ;; `wasi:random/random.get-random-bytes(len: u64) -> list<u8>`
   ;;   canon-lower'd to `(func (param i64 i32))` — params are
   ;;   `(len, ret_area_ptr)`. After the call the host has written
@@ -412,10 +421,8 @@
   ;; (sentinel for "uncached"); populated on first access via
   ;; `wasi:cli/{stdin,stdout,stderr}.get-…`. wasi-preview1
   ;; is single-threaded (no atomics, no shared memory) so a plain
-  ;; mut i32 is safe. We never drop these handles — preview1
-  ;; doesn't surface `fd_close` for fd 1 / 2 — so the
-  ;; `[resource-drop]output-stream` import is declared for the
-  ;; splicer's GC anchor but never invoked from here.
+  ;; mut i32 is safe. We never drop these handles: `fd_close` of
+  ;; fd 0, 1 or 2 only marks the fd as closed.
   (global $stdin_handle  (mut i32) (i32.const -1))
   (global $stdout_handle (mut i32) (i32.const -1))
   (global $stderr_handle (mut i32) (i32.const -1))
@@ -561,14 +568,15 @@
   ;; The 3 slots before the table (`$ret_area + 464`) are the same for
   ;; fds 0, 1 and 2, so that `freopen` can redirect them. There, `-1`
   ;; means that the fd is still the standard stream, and `-2` that the
-  ;; program has closed the file that replaced it.
+  ;; program has closed it, or the file that replaced it. `$alloc_fd`
+  ;; uses a closed one again.
   ;;
   ;; Slots are initialised lazily — the `cabi_realloc` allocation
   ;; that backs `$ret_area` returns uninitialised memory, so a
   ;; fresh write pass is required to install `-1` sentinels in the
   ;; handle slot of every entry. `$descriptor_table_inited` is the
   ;; gate for that pass. Flags and position are not pre-cleared; they
-  ;; only matter after a successful `$alloc_fd_slot`, and
+  ;; only matter after a successful `$alloc_fd`, and
   ;; `$path_open` sets them right after allocation.
   (global $descriptor_table_inited (mut i32) (i32.const 0))
 
@@ -1347,7 +1355,7 @@
   ;; Helper: return the base of the `$descriptor_table`, initialising
   ;; the first slots, and the 3 slots for stdio before them, on first
   ;; call. Only the handle `-1` matters; `$path_open` sets the rest after
-  ;; a successful `$alloc_fd_slot`.
+  ;; a successful `$alloc_fd`.
   (func $ensure_descriptor_table (result i32)
     (local $base i32)
     call $ensure_ret_area
@@ -1422,14 +1430,16 @@
     local.get $slot
     call $slot_addr)
 
-  ;; Helper: find the first free slot in `$descriptor_table`, write
-  ;; `handle` into its handle field, and return the slot index.
+  ;; Helper: write `handle` into the slot of the lowest free fd, and
+  ;; return this fd. That can be 0, 1 or 2 if the program has closed it.
   ;; Returns `-1` if the table is full (caller maps to `EMFILE=33`
   ;; after dropping the handle). The other fields are left
   ;; untouched; callers (`$path_open`) set them explicitly after a
   ;; successful allocation.
-  (func $alloc_fd_slot (param $handle i32) (result i32)
+  (func $alloc_fd (param $handle i32) (result i32)
     (local $i i32) (local $entry i32)
+    i32.const -3                   ;; the slot of fd 0
+    local.set $i
     loop $next
       local.get $i
       call $ensure_slot
@@ -1441,13 +1451,28 @@
       end
       local.get $entry
       i32.load offset=0
+      i32.const -2                 ;; a closed fd 0, 1 or 2
       i32.const -1
+      local.get $i
+      i32.const 0
+      i32.lt_s
+      select
       i32.eq
       if
         local.get $entry
         local.get $handle
         i32.store offset=0
+        ;; The preopens are between fd 2 and the fd of slot 0.
         local.get $i
+        i32.const 3
+        i32.add
+        i32.const 0
+        call $ensure_preopens
+        local.get $i
+        i32.const 0
+        i32.lt_s
+        select
+        i32.add
         return
       end
       local.get $i
@@ -1568,8 +1593,8 @@
     end
     i32.const 0)
 
-  ;; Helper: whether `fd` is 0, 1 or 2 and no file has replaced the
-  ;; standard stream.
+  ;; Helper: whether `fd` is 0, 1 or 2 and still the standard stream: it
+  ;; is not closed, and no file has replaced it.
   (func $is_std_stream (param $fd i32) (result i32)
     local.get $fd
     i32.const 3
@@ -1809,9 +1834,38 @@
       i32.const 0
     end)
 
+  ;; Helper: map the `stream-error` of the `result` at `$ra` to an errno,
+  ;; and drop its `error`. The variant starts at offset 4: tag u8 (0 =
+  ;; last-operation-failed, 1 = closed), `own<error>` at offset 8. EIO if
+  ;; the stream is closed or the host does not know the reason.
+  (func $stream_errno (param $ra i32) (result i32)
+    (local $error i32)
+    local.get $ra
+    i32.load8_u offset=4
+    if
+      i32.const 29                       ;; EIO
+      return
+    end
+    local.get $ra
+    i32.load offset=8
+    local.tee $error
+    local.get $ra
+    call $filesystem_error_code
+    local.get $error
+    call $error_drop
+    local.get $ra
+    i32.load8_u offset=0
+    if (result i32)
+      local.get $ra
+      i32.load8_u offset=1
+      call $errno_from_error_code
+    else
+      i32.const 29                       ;; EIO
+    end)
+
   ;; Helper: write `buf[0..len]` to `handle` via
   ;; `blocking-write-and-flush`, which traps for more than 4096
-  ;; bytes. Maps `stream-error` to EIO; an
+  ;; bytes. Maps `stream-error` with `$stream_errno`; an
   ;; ok result returns 0. Skips zero-length writes (the canon
   ;; ABI accepts them, but preview2 hosts may surface a spurious
   ;; `closed` for an empty contents list).
@@ -1837,7 +1891,8 @@
     local.get $ra
     i32.load8_u
     if (result i32)
-      i32.const 29 ;; EIO
+      local.get $ra
+      call $stream_errno
     else
       i32.const 0
     end)
@@ -2201,7 +2256,8 @@
   ;;   6. Drop the stream (one resource churn per call; a future
   ;;      optimisation can cache the stream on the fd slot).
   ;;   7. Decode the result. `stream-error.closed` → return 0
-  ;;      bytes (EOF). `stream-error.last-operation-failed` → EIO.
+  ;;      bytes (EOF). `stream-error.last-operation-failed` →
+  ;;      `$stream_errno`.
   ;;      Success: read `bytes_read` from the ret-area; advance
   ;;      the slot's position by that many bytes; publish to
   ;;      *nread_ptr.
@@ -2312,13 +2368,14 @@
     local.set $tag
     local.get $tag
     if
-      ;; stream-error: inner tag at ra+4. 0 = last-operation-failed
-      ;; (→ EIO=29); 1 = closed (→ EOF, return 0 bytes).
+      ;; stream-error: inner tag at ra+4. 0 = last-operation-failed;
+      ;; 1 = closed (→ EOF, return 0 bytes).
       local.get $ra
       i32.load8_u offset=4
       i32.eqz
       if
-        i32.const 29
+        local.get $ra
+        call $stream_errno
         return
       end
       local.get 3                       ;; nread_ptr
@@ -2346,9 +2403,9 @@
     i32.const 0)
   ;; preview1 `fd_close(fd) -> errno`.
   ;;
-  ;;   fd 0..2 (stdio)            → success (close-stdio is a no-op
-  ;;                                in preview1; matches wasmtime),
-  ;;                                unless a file has replaced it.
+  ;;   fd 0..2 (stdio)            → mark the fd as closed. The host
+  ;;                                keeps the stream. If a file has
+  ;;                                replaced it, this is a user fd.
   ;;   fd in preopen range         → success (preopens are owned by
   ;;                                the host and are immortal for the
   ;;                                process lifetime; closing them is
@@ -2366,7 +2423,11 @@
     local.get 0
     call $is_std_stream
     if
-      i32.const 0                       ;; stdio close: no-op
+      local.get 0
+      local.get 0
+      call $fd_slot_addr
+      call $free_fd_slot
+      i32.const 0
       return
     end
     local.get 0
@@ -2400,8 +2461,7 @@
   ;; opened_fd_ptr) -> errno`.
   ;;
   ;; 1. Resolve dirfd → preview2 descriptor handle via
-  ;;    `$resolve_fd` (which also publishes `n_preopens` so we can
-  ;;    compute the returned fd).
+  ;;    `$resolve_fd`.
   ;; 2. Translate preview1 flag bundles into the preview2
   ;;    `path-flags` / `open-flags` / `descriptor-flags` triple.
   ;;    The bit assignments for `path-flags.symlink-follow` and
@@ -2412,7 +2472,7 @@
   ;; 3. Call `descriptor.open-at`. On success the return-area holds
   ;;    `(tag=0, payload=descriptor handle)`; on error
   ;;    `(tag=1, payload=error-code ordinal)`.
-  ;; 4. Allocate a slot in `$descriptor_table`; if full, drop the
+  ;; 4. Allocate an fd with `$alloc_fd`; if there is none, drop the
   ;;    new handle and return `EMFILE=33`.
   ;; 5. Write the resulting preview1 fd at `*opened_fd_ptr`.
   ;;
@@ -2422,16 +2482,16 @@
   ;; `FDFLAGS_NONBLOCK` is deferred to a later subphase (it would
   ;; require per-call `read` vs `blocking-read` selection).
   (func $path_open (type $path_open_sig)
-    (local $dir_handle i32) (local $n_preopens i32) (local $err i32)
+    (local $dir_handle i32) (local $err i32)
     (local $path_flags i32) (local $open_flags i32) (local $desc_flags i32)
     (local $rights_lo i32) (local $ra i32) (local $slot_addr i32)
-    (local $tag i32) (local $payload i32) (local $slot i32)
+    (local $tag i32) (local $payload i32) (local $fd i32)
     local.get 2  local.get 3  call $check_path
     if  i32.const 25  return  end      ;; EILSEQ
     ;; 1. Resolve dirfd. Use offsets in the short-lived ret-slot
     ;;    (0..32) for the three out-pointers (handle, n_preopens,
-    ;;    slot_addr — we ignore slot_addr here but $resolve_fd
-    ;;    needs the param). We'll overwrite ret-slot bytes 0..8
+    ;;    slot_addr — we ignore the last two here but $resolve_fd
+    ;;    needs the params). We'll overwrite ret-slot bytes 0..8
     ;;    with the open-at result later.
     call $ensure_ret_area
     local.set $ra
@@ -2439,7 +2499,7 @@
     local.get $ra                       ;; out_handle_ptr (offset 0)
     local.get $ra
     i32.const 4
-    i32.add                              ;; out_n_preopens_ptr (offset 4)
+    i32.add                              ;; out_n_preopens_ptr (offset 4, ignored)
     local.get $ra
     i32.const 8
     i32.add                              ;; out_slot_addr_ptr (offset 8, ignored)
@@ -2452,9 +2512,6 @@
     local.get $ra
     i32.load offset=0
     local.set $dir_handle
-    local.get $ra
-    i32.load offset=4
-    local.set $n_preopens
     ;; 2. Flag translation.
     local.get 1                         ;; dirflags
     i32.const 1
@@ -2547,10 +2604,10 @@
       call $errno_from_error_code
       return
     end
-    ;; 5. payload is the new descriptor handle. Allocate a slot.
+    ;; 5. payload is the new descriptor handle. Allocate an fd.
     local.get $payload
-    call $alloc_fd_slot
-    local.tee $slot
+    call $alloc_fd
+    local.tee $fd
     i32.const 0
     i32.lt_s
     if
@@ -2562,10 +2619,10 @@
       return
     end
     ;; 5b. Set the flags and zero the position for the new fd.
-    ;;     `$alloc_fd_slot` writes only the handle field; the other
+    ;;     `$alloc_fd` writes only the handle field; the other
     ;;     bytes carry stale garbage from a previous fd_close.
-    local.get $slot
-    call $slot_addr
+    local.get $fd
+    call $fd_slot_addr
     local.tee $slot_addr
     local.get 7                         ;; fdflags
     i32.const 1                         ;; FDFLAGS_APPEND
@@ -2584,13 +2641,9 @@
     local.get $slot_addr
     i64.const 0
     i64.store offset=8
-    ;; 6. *opened_fd_ptr = 3 + n_preopens + slot.
+    ;; 6. *opened_fd_ptr = fd.
     local.get 8                         ;; opened_fd_ptr
-    local.get $n_preopens
-    local.get $slot
-    i32.add
-    i32.const 3
-    i32.add
+    local.get $fd
     i32.store
     i32.const 0)
 
@@ -2742,13 +2795,15 @@
   ;;     map preview2 descriptor-flags bitmap → preview1 fs_flags via
   ;;     `$preview1_fs_flags_from_descriptor_flags` and add the
   ;;     adapter-tracked APPEND; synthesise
-  ;;     rights from the filetype via
-  ;;     `$preview1_rights_{base,inheriting}_from_filetype`.
+  ;;     rights from the filetype, and from how the file was opened,
+  ;;     via `$preview1_rights_base` and
+  ;;     `$preview1_rights_inheriting_from_filetype`.
   ;;     Errors from either preview2 call map to preview1 errno
   ;;     via `$errno_from_error_code`.
   (func $fd_fdstat_get (type $fd_fdstat_get_sig)
     (local $ra i32) (local $handle i32) (local $err i32)
     (local $filetype i32) (local $fs_flags i32) (local $slot_addr i32)
+    (local $access i32)
     ;; ── Stdio branch (fd 0 / 1 / 2) ──
     local.get 0  call $is_std_stream
     if
@@ -2845,6 +2900,7 @@
     call $preview1_fs_flags_from_descriptor_flags
     local.set $fs_flags
     ;; APPEND is not a preview2 flag; it is in the slot, if there is one.
+    ;; So is whether the file was opened for reading and writing.
     local.get $slot_addr
     if
       local.get $fs_flags
@@ -2852,6 +2908,9 @@
       i32.load8_u offset=4
       i32.or
       local.set $fs_flags
+      local.get $slot_addr
+      i32.load8_u offset=5
+      local.set $access
     end
     ;; Write the fdstat record. Zero the first 8 bytes (filetype +
     ;; pad + fs_flags + pad) then overlay filetype + fs_flags.
@@ -2864,10 +2923,11 @@
     local.get 1
     local.get $fs_flags
     i32.store16 offset=2
-    ;; rights_base = synthesised from filetype.
+    ;; rights_base = synthesised from filetype and access.
     local.get 1
     local.get $filetype
-    call $preview1_rights_base_from_filetype
+    local.get $access
+    call $preview1_rights_base
     i64.store offset=8
     ;; rights_inheriting = directory inheriting mask (else 0).
     local.get 1
@@ -3038,13 +3098,14 @@
     local.set $tag
     local.get $tag
     if
-      ;; stream-error: inner tag 0 = last-operation-failed (EIO);
+      ;; stream-error: inner tag 0 = last-operation-failed;
       ;; 1 = closed (EOF → 0 bytes).
       local.get $ra
       i32.load8_u offset=4
       i32.eqz
       if
-        i32.const 29
+        local.get $ra
+        call $stream_errno
         return
       end
       local.get 4                           ;; nread_ptr
@@ -3879,25 +3940,28 @@
     local.get $out)
 
   ;; Helper: synthesize preview1 `fs_rights_base` (u64) from a
-  ;; preview1 filetype byte. The wasi-libc handle layer inspects
-  ;; this field to gate syscalls before they reach the host, so the
-  ;; values must align with the wasmtime reference adapter's
-  ;; bitmaps (otherwise wasi-libc may refuse to issue `read(fd, …)`
-  ;; on a regular-file fd we wired through `$fd_read`).
+  ;; preview1 filetype byte and from how the file was opened: for
+  ;; reading (1) and writing (2), as in the slot. wasi-libc's
+  ;; `fcntl(F_GETFL)` gets the access mode from FD_READ and FD_WRITE.
   ;;
-  ;;   Directory (3):    `RIGHTS_DIRECTORY_BASE`   = 0x0fbffe00
-  ;;   Regular file (4): `RIGHTS_REGULAR_FILE_BASE`= 0x008e001ff
-  ;;   Everything else:  `RIGHTS_FD_FILESTAT_GET` only (bit 21).
+  ;;   Directory (3):   `RIGHTS_DIRECTORY_BASE` = 0x0fbffe00
+  ;;   Everything else: `RIGHTS_REGULAR_FILE_BASE` = 0x08e001ff, with
+  ;;                    FD_READ (0x02) and FD_WRITE (0x40) only if the
+  ;;                    file was opened for that. Devices can be read,
+  ;;                    written and seeked here, too, and wasi-libc's
+  ;;                    `isatty` is only true without FD_SEEK, which is
+  ;;                    for the standard streams.
   ;;
   ;; Tracked under wazig-dev/zabt#179.
-  (func $preview1_rights_base_from_filetype
-    (param $ft i32) (result i64)
+  (func $preview1_rights_base (param $ft i32) (param $access i32) (result i64)
     local.get $ft  i32.const 3  i32.eq
     if i64.const 0x0fbffe00 return end
-    local.get $ft  i32.const 4  i32.eq
-    if i64.const 0x08e001ff return end
-    ;; Default: FD_FILESTAT_GET only.
-    i64.const 0x200000)
+    i32.const 0x08e001bd
+    local.get $access  i32.const 1  i32.and  i32.const 1  i32.shl
+    i32.or
+    local.get $access  i32.const 2  i32.and  i32.const 5  i32.shl
+    i32.or
+    i64.extend_i32_u)
 
   ;; Helper: synthesize preview1 `fs_rights_inheriting` (u64). Only
   ;; meaningful for directories: a sub-fd opened via `path_open`

@@ -29,10 +29,14 @@ This directory ships:
       `wasi:io/streams.[method]{output,input}-stream.blocking-…`;
       `fd_write` uses `descriptor.append-via-stream` for descriptors
       with `FDFLAGS_APPEND`. Writes go to the host in parts of at most
-      4096 bytes, the limit of `blocking-write-and-flush`. Reading from
+      4096 bytes, the limit of `blocking-write-and-flush`. If a stream
+      operation fails, `wasi:filesystem/types.filesystem-error-code`
+      gives the errno, for example `ENOSPC`. Reading from
       a file that was only opened for writing, or the reverse, is
       `EBADF`;
-    * `fd_close` → `[resource-drop]descriptor`;
+    * `fd_close` → `[resource-drop]descriptor`. Stdio is only closed in
+      the adapter, and the next `path_open` uses the fd again. Preopens
+      stay open;
     * `fd_seek` (user-fd) → adapter-tracked position update
       (`SEEK_END` adds the size from `descriptor.stat`);
       stdio → `ESPIPE`;
@@ -69,7 +73,8 @@ This directory ships:
       vs `UNKNOWN` for redirected stdio; user-fd branch lifts
       `descriptor.{get-type, get-flags}` and synthesises
       `fs_rights_*` from the resolved preview1 filetype
-      (wazig-dev/zabt#179);
+      (wazig-dev/zabt#179). Files have `FD_READ` and `FD_WRITE` as they
+      were opened, for `fcntl(F_GETFL)`;
     * `fd_pread` → `descriptor.read-via-stream(offset)` (clone of
       `fd_read`'s body with explicit caller offset and no
       position advance, matching POSIX `pread(2)`); stdio →

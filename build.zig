@@ -1017,6 +1017,7 @@ pub fn build(b: *std.Build) void {
             run.addArg("--dir");
             run.addDecoratedDirectoryArg("", b.path("tests/adapter"), b.fmt("::/{d}", .{i}));
         }
+        run.addArgs(&.{ "--dir", "/dev" });
         if (shape == .reactor) run.addArgs(&.{ "--invoke", "test()" });
         run.addFileArg(component);
         if (shape == .command) for (0..150) |_| run.addArg(&@as([1000]u8, @splat('x')));
