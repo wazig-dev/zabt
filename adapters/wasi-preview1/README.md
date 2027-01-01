@@ -85,8 +85,8 @@ This directory ships:
       after a `> 5` bounds check (`EINVAL` otherwise)
       (wazig-dev/zabt#180);
     * `fd_tell` → reads the adapter-tracked position from the
-      descriptor table slot (no preview2 round-trip; stdio +
-      preopens → `EBADF`) (wazig-dev/zabt#180);
+      descriptor table slot (no preview2 round-trip; stdio →
+      `ESPIPE`, preopens → `EBADF`) (wazig-dev/zabt#180);
     * `path_readlink` → `descriptor.readlink-at(path)`; the
       canon-lifted string lands in the bump arena via mode-2
       import-alloc, then `memcpy`'d truncated to `min(len,

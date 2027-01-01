@@ -432,12 +432,25 @@
           (i32.const 51)))
         (call $check (i32.const 203) (i32.eqz (call $fd_close (local.get $fd)))))))
 
+  (func $check_no_position (param $number i32) (param $fd i32) (param $errno i32)
+    (call $check (local.get $number)
+      (i32.eq (call $fd_tell (local.get $fd) (i32.const 32)) (local.get $errno)))
+    (call $check (local.get $number)
+      (i32.eq (call $fd_seek (local.get $fd) (i64.const 0) (i32.const 1) (i32.const 32)) (local.get $errno))))
+
+  ;; Standard streams have no position, which is ESPIPE and not EBADF.
+  (func $test_stdio_position
+    (call $check_no_position (i32.const 205) (i32.const 0) (i32.const 70))
+    (call $check_no_position (i32.const 206) (i32.const 1) (i32.const 70))
+    (call $check_no_position (i32.const 207) (i32.const 2) (i32.const 70)))
+
   ;; Closed standard streams are EBADF. A file can still replace them, and the
   ;; next files that are opened get their descriptors.
   (func $test_close_stdio (local $fd i32)
     (local.set $fd (call $open (i32.const 1024) (i32.const 0) (i32.const 0)))
     (call $check (i32.const 210) (i32.eqz (call $fd_close (i32.const 0))))
     (call $check (i32.const 211) (i32.eq (call $fd_close (i32.const 0)) (i32.const 8)))
+    (call $check_no_position (i32.const 208) (i32.const 0) (i32.const 8))
     (call $check (i32.const 212) (i32.eq (call $fd_fdstat_get (i32.const 0) (i32.const 64)) (i32.const 8)))
     (call $subscription (i32.const 0) (i32.const 1) (i32.const 0) (i64.const 0) (i32.const 0))
     (call $poll (i32.const 213) (i32.const 1) (i32.const -8))
@@ -465,6 +478,8 @@
       (i32.eq (call $open (i32.const 1024) (i32.const 0) (i32.const 0)) (local.get $fd))))
 
   (func $test (export "zabt:adapter-test/files#test") (result i32)
+    ;; First, because other tests put files in the place of standard streams.
+    (call $test_stdio_position)
     (call $test_append)
     (call $test_renumber)
     (call $test_renumber_far)

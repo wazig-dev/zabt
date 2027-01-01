@@ -3168,13 +3168,17 @@
   ;; preview1 `fd_tell(fd, offset_ptr) -> errno`.
   ;;
   ;; Reads the adapter-tracked file position from the descriptor
-  ;; table slot. Stdio + preopens have no tracked position and
-  ;; return EBADF — POSIX `lseek(fd, 0, SEEK_CUR)` on an
-  ;; unseekable fd returns ESPIPE, but wasi-libc's
-  ;; `__wasi_fd_tell` wrapper translates EBADF to "no position",
-  ;; which is what we want here.
+  ;; table slot. Stdio has none → ESPIPE, as from `fd_seek`:
+  ;; wasi-libc calls this function for `lseek(fd, 0, SEEK_CUR)`.
+  ;; Preopens → EBADF, as with Preview 1 in Wasmtime.
   (func $fd_tell (type $fd_fdstat_get_sig)
     (local $ra i32) (local $err i32) (local $slot_addr i32)
+    local.get 0
+    call $is_std_stream
+    if
+      i32.const 70                          ;; ESPIPE (stdio)
+      return
+    end
     call $ensure_ret_area
     local.set $ra
     local.get 0                             ;; fd
