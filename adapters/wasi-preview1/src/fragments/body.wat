@@ -464,7 +464,7 @@
   ;;   512..2560   `$descriptor_table` — the first 128 of its 16-byte
   ;;               slots for user-opened fds. Each slot is:
   ;;                 offset 0  i32 descriptor handle (-1 = free)
-  ;;                 offset 4  u8  `FDFLAGS_APPEND`, or 0
+  ;;                 offset 4  u8  `FDFLAGS_APPEND` and `FDFLAGS_NONBLOCK`
   ;;                 offset 5  u8  opened for reading (1), writing (2)
   ;;                 offset 8  u64 file position (advanced by
   ;;                           `fd_read` / set by `fd_seek`)
@@ -555,8 +555,9 @@
   ;; Slots never move. Each slot:
   ;;
   ;;   offset 0  i32  descriptor handle (or `-1` = free)
-  ;;   offset 4  u8   `FDFLAGS_APPEND` (1), or 0; preview2 has no such
-  ;;                  flag, so this is purely adapter-side state
+  ;;   offset 4  u8   `FDFLAGS_APPEND` (1) and `FDFLAGS_NONBLOCK` (4);
+  ;;                  preview2 has no such flags, so this is purely
+  ;;                  adapter-side state
   ;;   offset 5  u8   whether the file was opened for reading (1) and
   ;;                  writing (2). For a wrong use, the host only
   ;;                  returns a stream error, which is EIO here
@@ -2100,6 +2101,7 @@
   (func $fd_write (type $fd_write_sig)
     (local $handle i32) (local $ra i32) (local $slot_addr i32)
     (local $position i64) (local $err i32) (local $written i32)
+    (local $append i32)
     local.get 0   ;; fd
     call $is_std_stream
     if
@@ -2143,7 +2145,10 @@
     i64.load offset=8
     local.set $position
     local.get $slot_addr
-    i32.load8_u offset=4                 ;; FDFLAGS_APPEND
+    i32.load8_u offset=4
+    i32.const 1                          ;; FDFLAGS_APPEND
+    i32.and
+    local.tee $append
     if (result i32)
       local.get $handle
       local.get 1   ;; iovs
@@ -2170,8 +2175,7 @@
       local.get $err
       return
     end
-    local.get $slot_addr
-    i32.load8_u offset=4
+    local.get $append
     if
       ;; The write started at the end of the file, wherever that was, so
       ;; the end is now the position (`descriptor.stat` result area at
@@ -2479,8 +2483,8 @@
   ;; `fs_rights_inheriting` is advisory in preview1 with no preview2
   ;; equivalent; silently ignored, matching wasmtime.
   ;; `FDFLAGS_APPEND` is kept in the slot for `$fd_write`.
-  ;; `FDFLAGS_NONBLOCK` is deferred to a later subphase (it would
-  ;; require per-call `read` vs `blocking-read` selection).
+  ;; `FDFLAGS_NONBLOCK` is kept there too, but only for
+  ;; `$fd_fdstat_get`; reading and writing ignores it.
   (func $path_open (type $path_open_sig)
     (local $dir_handle i32) (local $err i32)
     (local $path_flags i32) (local $open_flags i32) (local $desc_flags i32)
@@ -2625,7 +2629,7 @@
     call $fd_slot_addr
     local.tee $slot_addr
     local.get 7                         ;; fdflags
-    i32.const 1                         ;; FDFLAGS_APPEND
+    i32.const 5                         ;; FDFLAGS_APPEND | FDFLAGS_NONBLOCK
     i32.and
     i32.store8 offset=4
     local.get $slot_addr
@@ -2794,7 +2798,7 @@
   ;;     filetype byte via `$preview1_filetype_from_descriptor_type`;
   ;;     map preview2 descriptor-flags bitmap → preview1 fs_flags via
   ;;     `$preview1_fs_flags_from_descriptor_flags` and add the
-  ;;     adapter-tracked APPEND; synthesise
+  ;;     adapter-tracked APPEND and NONBLOCK; synthesise
   ;;     rights from the filetype, and from how the file was opened,
   ;;     via `$preview1_rights_base` and
   ;;     `$preview1_rights_inheriting_from_filetype`.
@@ -2899,8 +2903,9 @@
     i32.load8_u offset=1
     call $preview1_fs_flags_from_descriptor_flags
     local.set $fs_flags
-    ;; APPEND is not a preview2 flag; it is in the slot, if there is one.
-    ;; So is whether the file was opened for reading and writing.
+    ;; APPEND and NONBLOCK are not preview2 flags; they are in the slot,
+    ;; if there is one. So is whether the file was opened for reading and
+    ;; writing.
     local.get $slot_addr
     if
       local.get $fs_flags
@@ -2938,7 +2943,8 @@
 
   ;; preview1 `fd_fdstat_set_flags(fd, fdflags) -> errno`.
   ;;
-  ;; Changes `FDFLAGS_APPEND`, which is adapter-side state in the slot.
+  ;; Changes `FDFLAGS_APPEND` and `FDFLAGS_NONBLOCK`, which are
+  ;; adapter-side state in the slot.
   ;; The other flags are ignored: preview2
   ;; `wasi:filesystem/types@0.2.6` can only set them in
   ;; `descriptor.open-at`, and wasi-libc's `fcntl(F_SETFL)` usually
@@ -2964,7 +2970,7 @@
     if
       local.get $slot_addr
       local.get 1
-      i32.const 1                        ;; FDFLAGS_APPEND
+      i32.const 5                        ;; FDFLAGS_APPEND | FDFLAGS_NONBLOCK
       i32.and
       i32.store8 offset=4
     end
@@ -3930,7 +3936,7 @@
   ;; preview1 APPEND / NONBLOCK / RSYNC have no preview2 source in
   ;; 0.2.6 (the open-time `descriptor-flags` set drops them), so
   ;; the returned bits never include those. `$fd_fdstat_get` adds
-  ;; APPEND from the descriptor's slot. Tracked under
+  ;; APPEND and NONBLOCK from the descriptor's slot. Tracked under
   ;; wazig-dev/zabt#179.
   (func $preview1_fs_flags_from_descriptor_flags
     (param $df i32) (result i32)

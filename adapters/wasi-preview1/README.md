@@ -102,9 +102,11 @@ This directory ships:
       directory or a closed descriptor is `EBADF` for the whole call;
     * `sched_yield` → trivial success;
     * `proc_raise` → `ENOSYS=52` (advisory; no preview2 equivalent);
-    * `fd_fdstat_set_flags` → changes `FDFLAGS_APPEND`, which is
-      adapter-tracked. The other flags are ignored, because preview2
-      0.2.6 has no descriptor-flags mutator; stdio → `EBADF`;
+    * `fd_fdstat_set_flags` → changes `FDFLAGS_APPEND` and
+      `FDFLAGS_NONBLOCK`, which are adapter-tracked. Reading and
+      writing ignores `FDFLAGS_NONBLOCK`. The other flags are ignored,
+      because preview2 0.2.6 has no descriptor-flags mutator;
+      stdio → `EBADF`;
     * `fd_allocate` → `ENOSYS=52` permanently: preview2 0.2.6
       has no `posix_fallocate` analog; `descriptor.set-size`
       truncates rather than pre-allocates (wazig-dev/zabt#180,
