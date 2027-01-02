@@ -110,6 +110,10 @@
     (call $check (i32.const 3) (i32.eqz (call $fd_fdstat_get (local.get $fd) (i32.const 64))))
     (i32.and (i32.load16_u (i32.const 66)) (i32.const 1)))
 
+  (func $check_flags (param $number i32) (param $fd i32) (param $expected i32)
+    (call $check (local.get $number) (i32.eqz (call $fd_fdstat_get (local.get $fd) (i32.const 64))))
+    (call $check (local.get $number) (i32.eq (i32.load16_u (i32.const 66)) (local.get $expected))))
+
   ;; FD_READ (2) and FD_WRITE (0x40), from which wasi-libc gets the access mode.
   (func $check_access (param $number i32) (param $fd i32) (param $expected i32)
     (call $check (local.get $number) (i32.eqz (call $fd_fdstat_get (local.get $fd) (i32.const 64))))
@@ -146,6 +150,28 @@
     (call $check (i32.const 26) (i32.eqz (call $fd_fdstat_set_flags (local.get $fd) (i32.const 1))))
     (call $check (i32.const 27) (i32.eq (call $fd_fdstat_set_flags (i32.const 1) (i32.const 1)) (i32.const 8)))
     (call $check (i32.const 28) (i32.eqz (call $fd_close (local.get $fd)))))
+
+  ;; NONBLOCK (4) is only reported. Without APPEND (1), a file is still written at its position.
+  (func $test_nonblock (local $fd i32) (local $other i32)
+    (local.set $fd (call $open (i32.const 1029) (i32.const 9) (i32.const 4))) ;; CREAT, TRUNC
+    (call $check_flags (i32.const 230) (local.get $fd) (i32.const 4))
+    (call $write (i32.const 231) (local.get $fd) (i32.const 1040) (i32.const 8))
+    (call $seek_to_start (local.get $fd))
+    (call $write (i32.const 232) (local.get $fd) (i32.const 1049) (i32.const 1))
+    (call $check_position (i32.const 233) (local.get $fd) (i64.const 1))
+    (call $check_content (i32.const 234) (local.get $fd) (i64.const 0) (i64.const 0x7978783534333277)) ;; w2345xxy
+    (call $check (i32.const 235) (i32.eqz (call $fd_fdstat_set_flags (local.get $fd) (i32.const 0))))
+    (call $check_flags (i32.const 236) (local.get $fd) (i32.const 0))
+    (call $check (i32.const 237) (i32.eqz (call $fd_fdstat_set_flags (local.get $fd) (i32.const 5))))
+    (call $check_flags (i32.const 238) (local.get $fd) (i32.const 5))
+    (call $write (i32.const 239) (local.get $fd) (i32.const 1049) (i32.const 1))
+    (call $check_position (i32.const 240) (local.get $fd) (i64.const 9))
+    ;; The flags belong to the descriptor, and move with it.
+    (local.set $other (call $open (i32.const 1029) (i32.const 0) (i32.const 0)))
+    (call $check_flags (i32.const 241) (local.get $other) (i32.const 0))
+    (call $check (i32.const 242) (i32.eqz (call $fd_renumber (local.get $fd) (local.get $other))))
+    (call $check_flags (i32.const 243) (local.get $other) (i32.const 5))
+    (call $check (i32.const 244) (i32.eqz (call $fd_close (local.get $other)))))
 
   (func $test_renumber (local $a i32) (local $b i32)
     (local.set $a (call $open (i32.const 1024) (i32.const 0) (i32.const 1)))
@@ -481,6 +507,7 @@
     ;; First, because other tests put files in the place of standard streams.
     (call $test_stdio_position)
     (call $test_append)
+    (call $test_nonblock)
     (call $test_renumber)
     (call $test_renumber_far)
     (call $test_inode_numbers)
